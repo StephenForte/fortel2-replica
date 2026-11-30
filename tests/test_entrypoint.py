@@ -34,10 +34,12 @@ def _pin_constant(name):
 
 PIN_RETH_VERSION_LINE = _pin_constant("VERSION_LINE")
 PIN_RETH_COMMIT_LINE = _pin_constant("COMMIT_LINE")
-# Measured from the linux/amd64 op-node v1.20.2 binary: `op-node --version`.
-PIN_OP_NODE_VERSION = "v1.20.2"
-PIN_OP_NODE_COMMIT = "72fcf947"
-PIN_OP_NODE_VERSION_TEXT = "op-node version v1.20.2-72fcf947-1794432498\n"
+# From the pinned linux/amd64 op-node binary's buildinfo ldflags
+# (GitCommit, GitDate, Version, empty Meta) plus urfave's
+# `op-node version` print. Not op-reth's commit.
+PIN_OP_NODE_VERSION = "v1.21.0"
+PIN_OP_NODE_COMMIT = "2ad37990"
+PIN_OP_NODE_VERSION_TEXT = "op-node version v1.21.0-2ad37990-1795437234\n"
 EXPECTED_GENESIS_HASH = (
     "0xe242b1a3312b509e7df1496847f0bd0b115cb66676b1e973a355296c99e2386d"
 )
@@ -514,9 +516,12 @@ printf '%064d\n' 0
         )
 
     def test_refuses_reth_release_candidate_with_release_commit(self):
-        # Measured linux/amd64 op-reth v2.9.0-rc.1 --version uses this version
-        # line and the same commit as the release. The whole-line check must
-        # reject it. The previous rc banner stays refused too.
+        # v2.10.0-rc.4 is the same commit as the release. A commit-only check
+        # would accept it. The whole-line version check must reject it.
+        # Older rc banners stay refused too.
+        self._assert_reth_pin_refused(
+            "op-reth Version: 2.10.0-rc.4\n" f"{PIN_RETH_COMMIT_LINE}\n"
+        )
         self._assert_reth_pin_refused(
             "op-reth Version: 2.9.0-rc.1\n" f"{PIN_RETH_COMMIT_LINE}\n"
         )
@@ -524,16 +529,24 @@ printf '%064d\n' 0
             "op-reth Version: 2.8.2-rc.1\n" f"{PIN_RETH_COMMIT_LINE}\n"
         )
 
-    def test_accepts_exact_v290_version_block(self):
-        # Stdout of linux/amd64 op-reth v2.9.0 --version (R-0034). Extra
-        # lines after the two pin lines must not be required, and these
-        # exact lines must pass.
-        text = (
+    def test_refuses_v290_executed_lines(self):
+        # Before: these two whole lines were the pin (R-0034), so this text passed.
+        # After: they are the previous image's output and must fail closed.
+        self._assert_reth_pin_refused(
             "op-reth Version: 2.9.0\n"
             "Commit SHA: 72fcf9479ea7ee1105b823d23da8bf58ba58136d\n"
-            "Build Timestamp: 1794432498\n"
+        )
+
+    def test_accepts_exact_v2100_version_block(self):
+        # Clap prefixes the binary name onto op-version's long version, so
+        # the first line is "op-reth Version: 2.10.0". Extra lines after the
+        # two pin lines must not be required, and these exact lines must pass.
+        text = (
+            "op-reth Version: 2.10.0\n"
+            "Commit SHA: 65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf\n"
+            "Build Timestamp: unknown\n"
             "Build Features: unknown\n"
-            "Build Profile: maxperf\n"
+            "Build Profile: unknown\n"
         )
         result = subprocess.run(
             [sys.executable, str(PIN_CHECK), "check"],
@@ -544,9 +557,24 @@ printf '%064d\n' 0
         )
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn(
-            "op-reth pin ok: op-reth Version: 2.9.0 / "
-            "Commit SHA: 72fcf9479ea7ee1105b823d23da8bf58ba58136d",
+            "op-reth pin ok: op-reth Version: 2.10.0 / "
+            "Commit SHA: 65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf",
             result.stdout,
+        )
+
+    def test_refuses_v2100_near_misses(self):
+        # Whole line, not a prefix. 2.10.0-rc.4, 2.10.00, 2.10.1, and 2.1.0
+        # all fail, including when they carry the release commit.
+        for version in ("2.10.0-rc.4", "2.10.00", "2.10.1", "2.1.0"):
+            self._assert_reth_pin_refused(
+                f"op-reth Version: {version}\n{PIN_RETH_COMMIT_LINE}\n"
+            )
+
+    def test_refuses_reth_version_with_op_node_commit(self):
+        # Right version, op-node's commit. The two pins are not one constant.
+        self._assert_reth_pin_refused(
+            "op-reth Version: 2.10.0\n"
+            "Commit SHA: 2ad37990e12cc9d023008aeab2c036427157efdd\n"
         )
 
     def test_refuses_bare_op_reth_tag(self):
@@ -556,10 +584,13 @@ printf '%064d\n' 0
 
     def test_refuses_reth_version_near_miss(self):
         # Before: a trailing character on "Reth Version: 2.3.0-dev" failed.
-        # After: the same whole-line rule applies to "op-reth Version: 2.9.0"
-        # and to its commit. "op-reth Version: 2.9.00" and "2.8.20" fail, a
+        # After: the same whole-line rule applies to "op-reth Version: 2.10.0"
+        # and to its commit. "op-reth Version: 2.10.00" and "2.9.00" fail, a
         # trailing character on the commit fails, and so does the old v2.3.3
         # version line with a suffix.
+        self._assert_reth_pin_refused(
+            "op-reth Version: 2.10.00\n" f"{PIN_RETH_COMMIT_LINE}\n"
+        )
         self._assert_reth_pin_refused(
             "op-reth Version: 2.9.00\n" f"{PIN_RETH_COMMIT_LINE}\n"
         )
@@ -691,10 +722,50 @@ printf '%064d\n' 0
         )
 
     def test_refuses_previous_v1201_op_node_pin(self):
-        # Measured v1.20.1 line (R-0032 / R-0033). Must fail on the v1.20.2 pin.
+        # Measured v1.20.1 line (R-0032 / R-0033). Must fail on the v1.21.0 pin.
         self._assert_op_node_pin_refused(
             "op-node version v1.20.1-f73158e5-1793585300\n"
         )
+
+    def test_refuses_previous_v1202_op_node_pin(self):
+        # Before: this line was the pin (R-0034), so this text passed.
+        # After: it is the previous image's output and must fail closed.
+        self._assert_op_node_pin_refused(
+            "op-node version v1.20.2-72fcf947-1794432498\n"
+        )
+
+    def test_refuses_op_node_at_reth_commit(self):
+        # Right version, op-reth's commit. A shared commit constant would
+        # accept this and then reject the real op-node binary, or the reverse.
+        self._assert_op_node_pin_refused(
+            "op-node version v1.21.0-65e80332-1795437234\n"
+        )
+
+    def test_refuses_op_node_v1210_release_candidate_same_commit(self):
+        # v1.21.0-rc.4 peels to the same commit as the release. The version
+        # prefix has to reject it; the commit alone cannot.
+        self._assert_op_node_pin_refused(
+            "op-node version v1.21.0-rc.4-2ad37990-1795437234\n"
+        )
+
+    def test_refuses_op_node_v1210_trailing_digit(self):
+        self._assert_op_node_pin_refused(
+            "op-node version v1.21.00-2ad37990-1795437234\n"
+        )
+        self._assert_op_node_pin_refused(
+            "op-node version v1.21.10-2ad37990-1795437234\n"
+        )
+
+    def test_op_node_commit_is_not_the_reth_commit(self):
+        entry = (ROOT / "entrypoint-reth.sh").read_text(encoding="utf-8")
+        node_commit = re.search(
+            r"^PIN_OP_NODE_COMMIT='([^']+)'$", entry, re.MULTILINE
+        )
+        self.assertIsNotNone(node_commit)
+        self.assertEqual(PIN_OP_NODE_COMMIT, node_commit.group(1))
+        self.assertNotIn(node_commit.group(1), PIN_RETH_COMMIT_LINE)
+        self.assertIn("65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf", PIN_RETH_COMMIT_LINE)
+        self.assertNotIn("65e80332", node_commit.group(1))
 
     def test_refuses_previous_op_node_v1_19_11(self):
         self._assert_op_node_pin_refused(

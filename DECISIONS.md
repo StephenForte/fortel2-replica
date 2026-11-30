@@ -1220,3 +1220,57 @@ The hourly client is `User-Agent: Python-urllib/3.15`, `POST /`, no Referer, at 
 **Not done here.** No `proxy_next_upstream` (one upstream; a retry would block on the same resolver timeout). `resolver_timeout` stays 5s so a miss stays a 5s 502. No reth env change.
 
 Next free R-id is **R-0036**.
+
+## R-0036 — replica op-reth v2.10.0 + op-node v1.21.0
+
+*2026-11-30 · supersedes the R-0034 op-reth pin and the op-node half of R-0034. Same uid 10001, loopback RPC, genesis, rollup config, memory and L1 knobs, `--rpc.gascap=60000000`, and nine apk pins. PR ready, not deployed.*
+
+**Why.** The Mac sequencer is moving to op-reth v2.10.0 and op-node v1.21.0. The replica follows so both ends run the same code. This change is the image pin only. The deploy waits for the Mac swap. Official [op-reth v2.10.0](https://github.com/ethereum-optimism/optimism/releases/tag/op-reth/v2.10.0) (published 2026-11-25T13:20:22Z, not a prerelease) and [op-node v1.21.0](https://github.com/ethereum-optimism/optimism/releases/tag/op-node/v1.21.0) (published 2026-11-25T13:20:06Z, not a prerelease). The two tags are not the same commit. op-reth is `65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf`. op-node is `2ad37990e12cc9d023008aeab2c036427157efdd`, two commits ahead (`36c7366b` image-build pin, then `2ad37990` go-ethereum bump). Chain 852 is a custom chain with forks through `jovian_time: 0`. It is not in the Lagoon schedule. `config/rollup.json` and `config/genesis.json` are unchanged. Neither file gained `lagoon_time` or `karst_time`.
+
+**Digests, measured 2026-11-30 without Docker.** Credential-free token, then the tag manifest. The command, with `<name>` of `op-reth` or `op-node` and `<tag>` of `v2.10.0` or `v1.21.0`:
+
+```
+curl -fsSL "https://us-docker.pkg.dev/v2/token?service=us-docker.pkg.dev&scope=repository:oplabs-tools-artifacts/images/<name>:pull"
+curl -fsSL -D - -o body \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json" \
+  "https://us-docker.pkg.dev/v2/oplabs-tools-artifacts/images/<name>/manifests/<tag>"
+```
+
+Header `docker-content-digest` and the SHA-256 of the body agreed for each index. Both media types are `application/vnd.oci.image.index.v1+json`.
+
+For `op-reth` tag `v2.10.0`, HTTP 200, index `sha256:885007dce21382f44269734c7b02f065c8cbc12c7b18c3aeb35e1e93cc045997`. Revision annotation `org.opencontainers.image.revision` = `65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf`. linux/amd64 `sha256:2ab7631ca125c3fc5b62fb29153427d508a7312a944114705a890288e8a910a7` (manifest header and body agree; config blob `sha256:f23607e78d23870260644b777738a7e401820eace15e335d91cc2840b0996c46`; User `0`, Entrypoint `/usr/local/bin/op-reth`, Cmd null). linux/arm64 `sha256:35bc3f3049ae83bb2b8ed94c82c5b834d8f2f7ec1b7f47221c2c1d8410472801`. One gzip layer, `sha256:94fe8f3242c810f70fcc039d2fb85843d90ff3631f8a8c9c20eadfe0d9ad6e5e`.
+
+For `op-node` tag `v1.21.0`, HTTP 200, index `sha256:edd773e1351823b8ec950b59c5382b11d4032d3f8503dfc11caa5f23924e3b84`. Revision annotation `2ad37990e12cc9d023008aeab2c036427157efdd`. linux/amd64 `sha256:34f5d15565f822f57c6ee11d86b973351b1ee74d5ed683151a9b95c59b1bfecd` (header and body agree; config blob `sha256:dba9f61287eb554277017040066dd891ca72342629aaeaf3092911edae23089c`; User `0`, Entrypoint null, Cmd `op-node`). linux/arm64 `sha256:d6f40e7fb8e15b0a9f1640a32b61a89e5eb9154c2ff98d70613f19cc713bdf69`. One gzip layer, `sha256:229d496db560a269c3a6b10d6fa5f7e5dbdc6e41ccfdd03ac6181ef6631e2a22`.
+
+The rc tags are different indexes with the same revision, so a commit match cannot tell them apart. `op-reth:v2.10.0-rc.4` index is `sha256:8b9f999fdb2414e9faf9f6081887f042c43bf60ac82c39effa847385bb435a49`, same revision `65e80332…`. `op-node:v1.21.0-rc.4` index is `sha256:2ede61eda13a597b8729d842c71051faf1ae4dbb4ef57a658588aa5844739add`, same revision `2ad37990…`. `Dockerfile.reth` and `docker-compose.yml` pin the release indexes, not an rc image, a child digest, or a floating tag. Compose carries the same index strings because the existing digest tests require both image files to name the release pin. `--rpc.gascap=60000000`, the `/data` mount, and the rest of compose are unchanged.
+
+**Tag peel.** GitHub git tag API, fetched independently of the images. These are sibling annotated tags on one commit, not a release tag that points at the rc tag.
+
+`op-reth/v2.10.0` annotated tag `d5052544f4dd5d0a5734519495d2ca0df4a8e73e` → commit `65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf`. `op-reth/v2.10.0-rc.4` annotated tag `5325f20e92df11cb6a4abac91ae52be055429522` → the same commit.
+
+`op-node/v1.21.0` annotated tag `8ffe293ad9aefcbaeb35ad919acffc84bfcc1bc3` → commit `2ad37990e12cc9d023008aeab2c036427157efdd`. `op-node/v1.21.0-rc.4` annotated tag `dbd347a5aa8c6f483161320f0e1942c5e3a2971e` → the same commit.
+
+Image revision annotations match those commits. GitHub compare `op-reth/v2.9.0...op-reth/v2.10.0` reports 152 ahead, 0 behind. Compare `op-node/v1.20.2...op-node/v1.21.0` reports 154 ahead, 0 behind. Compare `65e80332…...2ad37990…` reports 2 ahead, 0 behind. Those counts are monorepo commits between the tags, not a count of replica-facing changes. The compare file list is capped at 300 and was not treated as complete.
+
+**Version lines, from the binaries and their printers. `--version` was not executed here.** This host is arm64 and has no amd64 interpreter (`exec format error`). Docker was not run. The linux/amd64 blobs were downloaded with the same token method and extracted.
+
+op-node buildinfo (`go version -m` on the extracted binary, which reads the build note and does not run the program) includes:
+
+```
+-X main.GitCommit=2ad37990e12cc9d023008aeab2c036427157efdd -X main.GitDate=1795437234 -X github.com/ethereum-optimism/optimism/op-node/version.Version=v1.21.0 -X github.com/ethereum-optimism/optimism/op-node/version.Meta=
+```
+
+`op-service.FormatVersion` keeps eight commit characters and appends the date when meta is empty. urfave prints `{name} version {version}`. The line the entrypoint requires is `op-node version v1.21.0-2ad37990-1795437234`. The same shape with op-reth's commit (`v1.21.0-65e80332-…`) or with `v1.21.0-rc.4-2ad37990-…` does not match. The Go toolchain reported by that buildinfo is `go1.26.11`. The CI job does not run `go version`; that reading is local.
+
+op-reth v2.10.0 calls `try_init_version_metadata` before clap parses, with `name_client` `op-reth` and `long_version` from `op_version` (`Version: {version}`, then `Commit SHA:`, `Build Timestamp:`, `Build Features:`, `Build Profile:`). Clap 4.6.1 `_render_version` prints `{name} {long_version}`. The prefix lands on the first line only, so `--version` starts with `op-reth Version:` plus the release version. The binary does not contain the rodata literal `v2.10.0`; the compiler materializes `2.10.0` with immediate stores (`mov` of `2.10` and `.0`). The whole-line pin is `op-reth Version: 2.10.0` and `Commit SHA: 65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf`. That rejects `2.10.0-rc.4`, `2.10.00`, `2.10.1`, and `2.1.0`, and it rejects op-node's commit on an otherwise right version line. The binary also contains reth's own default block `Version: 2.7.0` / the same commit / timestamp `1970-01-01T00:00:00.000000000Z` / features `asm_keccak,jemalloc,keccak_cache_global,otlp` / profile `build`. That is the embedded reth metadata, not the line clap prints after the override. The CI image job's verbatim `--version` is the check that this reading is right. If it disagrees, the pin moves to that log and not to the embedded 2.7.0 block.
+
+**What the release notes change, and what this replica does not.** op-reth v2.10.0 is a required upgrade for registry chains with a Lagoon time, and recommended for historical proofs and subblocks. Chain 852 uses its own rollup file, not the embedded registry. Lagoon times in the notes (`1796918401` for the Sepolia registry chains, `1799683201` for mainnet) were not copied in. op-node v1.21.0 rejects `lagoon_time` without `karst_time`; this file has neither. The notes' L1 `blobSchedule` cleanup does not apply: this replica derives from Sepolia's built-in L1 config. The notes say an OP Stack chain used as L1 is no longer supported; this replica's L1 is Sepolia. `eth_getProof` requests over 1,024 storage keys now error on proofs-history nodes. This replica does not configure a proofs store. `--txpool.enforce-tracked-nonce` stays off; the replica does not pass it. `--rpc.gascap=60000000` is unchanged. Help text was not re-measured on this host. The image job's boot smoke is what fails if a flag the entrypoint passes has gone.
+
+The runtime base stays the pinned OP Labs Wolfi image (`FROM reth`). `ubuntu:24.04` is not reintroduced.
+
+**Rollback.** Rolling back means reverting to the R-0034 pins (`op-reth:v2.9.0@sha256:8a3a7dba…`, `op-node:v1.20.2@sha256:5403cf20…`) and redeploying. Whether v2.9.0 reopens a datadir that v2.10.0 has opened is unproven on the Render disk. If a downgrade fails, use the existing snapshot recovery path. This work does not wipe a datadir and does not change a live service.
+
+**Deploy.** Not done. No Render deploy, no env change, no Blueprint apply, no canary. D-0152 still requires the operator to choose the canary after the Mac swap.
+
+Next free R-id is **R-0037**.

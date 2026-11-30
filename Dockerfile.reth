@@ -6,16 +6,17 @@
 # are comments only — do not float off the digest. The runtime base is the
 # pinned op-reth image itself (Wolfi, glibc 2.44). The entrypoint asserts
 # the whole-line pin in scripts/op-reth-pin-check.py and fails closed
-# otherwise. op-node must report `op-node version v1.20.2-72fcf947-…`
-# (R-0034; supersedes the op-node half of R-0032). The entrypoint matches
-# that whole prefix and fails closed otherwise.
+# otherwise. op-node must report `op-node version v1.21.0-2ad37990-…`
+# (R-0036; supersedes the op-node half of R-0034). The entrypoint matches
+# that whole prefix and fails closed otherwise. op-reth's commit is
+# 65e80332…, not op-node's.
 #
 # OP Labs op-node images are distroless (no /bin/sh). Do not RUN shell
 # commands on that image — copy the binary into this runtime. op-geth is
 # not in this image.
 #
-# Base image config, re-fetched 2026-11-19 (linux/amd64 config blob
-# sha256:8627f63a63ca18a05163ddd369fb98b9c9a938140f8e1a3bdbbb1fbe1bcb06f9):
+# Base image config, re-fetched 2026-11-30 (linux/amd64 config blob
+# sha256:f23607e78d23870260644b777738a7e401820eace15e335d91cc2840b0996c46):
 #   User: "0"
 #   Entrypoint: ["/usr/local/bin/op-reth"]
 #   Cmd: null
@@ -23,8 +24,8 @@
 # Those are overridden explicitly below. USER fortel2 is uid/gid 10001
 # because the live /data disk is owned by 10001.
 
-FROM us-docker.pkg.dev/oplabs-tools-artifacts/images/op-node:v1.20.2@sha256:5403cf20728c7d92ce2dadd50eea9629ea01deaa55415f24dfe4d0ed56f0fbaa AS node
-FROM us-docker.pkg.dev/oplabs-tools-artifacts/images/op-reth:v2.9.0@sha256:8a3a7dba2beb6a4446b570b0c55cae83c7406bcd7e5c6492b0de9559f94e96de AS reth
+FROM us-docker.pkg.dev/oplabs-tools-artifacts/images/op-node:v1.21.0@sha256:edd773e1351823b8ec950b59c5382b11d4032d3f8503dfc11caa5f23924e3b84 AS node
+FROM us-docker.pkg.dev/oplabs-tools-artifacts/images/op-reth:v2.10.0@sha256:885007dce21382f44269734c7b02f065c8cbc12c7b18c3aeb35e1e93cc045997 AS reth
 
 # Runtime. Same digest as `AS reth` (the only copy of the pin).
 FROM reth
