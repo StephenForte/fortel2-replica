@@ -538,15 +538,15 @@ printf '%064d\n' 0
         )
 
     def test_accepts_exact_v2100_version_block(self):
-        # Clap prefixes the binary name onto op-version's long version, so
-        # the first line is "op-reth Version: 2.10.0". Extra lines after the
-        # two pin lines must not be required, and these exact lines must pass.
+        # Verbatim stdout of linux/amd64 `op-reth --version` in CI run
+        # 46534568813. Extra lines after the two pin lines must not be
+        # required, and these exact lines must pass.
         text = (
             "op-reth Version: 2.10.0\n"
             "Commit SHA: 65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf\n"
-            "Build Timestamp: unknown\n"
+            "Build Timestamp: 1795212678\n"
             "Build Features: unknown\n"
-            "Build Profile: unknown\n"
+            "Build Profile: maxperf\n"
         )
         result = subprocess.run(
             [sys.executable, str(PIN_CHECK), "check"],

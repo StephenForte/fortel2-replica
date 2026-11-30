@@ -1263,13 +1263,29 @@ op-node buildinfo (`go version -m` on the extracted binary, which reads the buil
 
 `op-service.FormatVersion` keeps eight commit characters and appends the date when meta is empty. urfave prints `{name} version {version}`. The line the entrypoint requires is `op-node version v1.21.0-2ad37990-1795437234`. The same shape with op-reth's commit (`v1.21.0-65e80332-…`) or with `v1.21.0-rc.4-2ad37990-…` does not match. The Go toolchain reported by that buildinfo is `go1.26.11`. The CI job does not run `go version`; that reading is local.
 
-op-reth v2.10.0 calls `try_init_version_metadata` before clap parses, with `name_client` `op-reth` and `long_version` from `op_version` (`Version: {version}`, then `Commit SHA:`, `Build Timestamp:`, `Build Features:`, `Build Profile:`). Clap 4.6.1 `_render_version` prints `{name} {long_version}`. The prefix lands on the first line only, so `--version` starts with `op-reth Version:` plus the release version. The binary does not contain the rodata literal `v2.10.0`; the compiler materializes `2.10.0` with immediate stores (`mov` of `2.10` and `.0`). The whole-line pin is `op-reth Version: 2.10.0` and `Commit SHA: 65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf`. That rejects `2.10.0-rc.4`, `2.10.00`, `2.10.1`, and `2.1.0`, and it rejects op-node's commit on an otherwise right version line. The binary also contains reth's own default block `Version: 2.7.0` / the same commit / timestamp `1970-01-01T00:00:00.000000000Z` / features `asm_keccak,jemalloc,keccak_cache_global,otlp` / profile `build`. That is the embedded reth metadata, not the line clap prints after the override. The CI image job's verbatim `--version` is the check that this reading is right. If it disagrees, the pin moves to that log and not to the embedded 2.7.0 block.
+op-reth v2.10.0 calls `try_init_version_metadata` before clap parses, with `name_client` `op-reth` and `long_version` from `op_version` (`Version: {version}`, then `Commit SHA:`, `Build Timestamp:`, `Build Features:`, `Build Profile:`). Clap 4.6.1 `_render_version` prints `{name} {long_version}`. The prefix lands on the first line only, so `--version` starts with `op-reth Version:` plus the release version. The binary does not contain the rodata literal `v2.10.0`; the compiler materializes `2.10.0` with immediate stores (`mov` of `2.10` and `.0`). The whole-line pin is `op-reth Version: 2.10.0` and `Commit SHA: 65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf`. That rejects `2.10.0-rc.4`, `2.10.00`, `2.10.1`, and `2.1.0`, and it rejects op-node's commit on an otherwise right version line. The binary also contains reth's own default block `Version: 2.7.0` / the same commit / timestamp `1970-01-01T00:00:00.000000000Z` / features `asm_keccak,jemalloc,keccak_cache_global,otlp` / profile `build`. That is the embedded reth metadata, not the line clap prints after the override. CI run [46534568813](https://github.com/StephenForte/fortel2-replica/actions/runs/46534568813) printed the override, not the embedded 2.7.0 block. Verbatim `op-reth --version`:
+
+```
+op-reth Version: 2.10.0
+Commit SHA: 65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf
+Build Timestamp: 1795212678
+Build Features: unknown
+Build Profile: maxperf
+```
+
+Verbatim `op-node --version`:
+
+```
+op-node version v1.21.0-2ad37990-1795437234
+```
 
 **What the release notes change, and what this replica does not.** op-reth v2.10.0 is a required upgrade for registry chains with a Lagoon time, and recommended for historical proofs and subblocks. Chain 852 uses its own rollup file, not the embedded registry. Lagoon times in the notes (`1796918401` for the Sepolia registry chains, `1799683201` for mainnet) were not copied in. op-node v1.21.0 rejects `lagoon_time` without `karst_time`; this file has neither. The notes' L1 `blobSchedule` cleanup does not apply: this replica derives from Sepolia's built-in L1 config. The notes say an OP Stack chain used as L1 is no longer supported; this replica's L1 is Sepolia. `eth_getProof` requests over 1,024 storage keys now error on proofs-history nodes. This replica does not configure a proofs store. `--txpool.enforce-tracked-nonce` stays off; the replica does not pass it. `--rpc.gascap=60000000` is unchanged. Help text was not re-measured on this host. The image job's boot smoke is what fails if a flag the entrypoint passes has gone.
 
 The runtime base stays the pinned OP Labs Wolfi image (`FROM reth`). `ubuntu:24.04` is not reintroduced.
 
 **Rollback.** Rolling back means reverting to the R-0034 pins (`op-reth:v2.9.0@sha256:8a3a7dba…`, `op-node:v1.20.2@sha256:5403cf20…`) and redeploying. Whether v2.9.0 reopens a datadir that v2.10.0 has opened is unproven on the Render disk. If a downgrade fails, use the existing snapshot recovery path. This work does not wipe a datadir and does not change a live service.
+
+**CI.** On head `285eb3e`, Tests run [46534568813](https://github.com/StephenForte/fortel2-replica/actions/runs/46534568813) passed. Python `Ran 208 tests in 115.843s` then `OK`. The image job took 1m37s (23:13:06Z–23:14:43Z) and printed the two version blocks above, then `op-reth pin ok: op-reth Version: 2.10.0 / Commit SHA: 65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf` and `op-node pin ok: v1.21.0 commit 2ad37990`. Boot smoke proves startup only, not derivation. The job does not run `go version`; that toolchain was not checked in CI. A local `go version -m` of the extracted op-node binary reported `go1.26.11`. Security scans run [46534568696](https://github.com/StephenForte/fortel2-replica/actions/runs/46534568696) passed (Semgrep and Trivy).
 
 **Deploy.** Not done. No Render deploy, no env change, no Blueprint apply, no canary. D-0152 still requires the operator to choose the canary after the Mac swap.
 
