@@ -1289,4 +1289,17 @@ The runtime base stays the pinned OP Labs Wolfi image (`FROM reth`). `ubuntu:24.
 
 **Deploy.** Not done. No Render deploy, no env change, no Blueprint apply, no canary. D-0152 still requires the operator to choose the canary after the Mac swap.
 
+**Deployed 2026-11-30 (update to the paragraph above).** PR #100 merged at `f23c313e`. The Mac sequencer moved to the same versions at 15:36 PT (ForteL2 D-0175). The operator waived the D-0152 canary for this bump, as for R-0034, and ran Manual Deploy on `fortel2-replica-reth` from the dashboard; auto-deploy is off (operator statement). Same `/data` disk, no env change, no Blueprint apply.
+
+Planner checks from the Mac, through the public read `fortel2-replica-rpc`:
+
+- 15:54 PT: `web3_clientVersion` = `op-reth/v2.10.0-65e80332/x86_64-linux`. Before the merge it was `op-reth/v2.9.0-72fcf947/x86_64-linux`.
+- The replica came back at 4324673, the height it had before the deploy, so the disk was reused.
+- Block hash and state root match the sequencer at 811872 (`0x5af991c9…`), 4324263 (the Mac swap point), 4324623 and 4324673.
+- 15:57:09 PT: the head advanced to 4324853, hash matching the sequencer, head age 35 s. That equals the sequencer's safe head at the time; the replica follows the safe head.
+- `eth_sendRawTransaction` through the public read still returns `-32601 method not allowed`. `fortel2-sequencer-rpc` answers 200.
+
+Not checked: the Render boot log (`skipping restore`, the two `pin ok` lines), a manual restart after the deploy, and SettlementOS `/api/networks`.
+
+
 Next free R-id is **R-0037**.
