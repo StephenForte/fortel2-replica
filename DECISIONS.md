@@ -1301,5 +1301,15 @@ Planner checks from the Mac, through the public read `fortel2-replica-rpc`:
 
 Not checked: the Render boot log (`skipping restore`, the two `pin ok` lines), a manual restart after the deploy, and SettlementOS `/api/networks`.
 
+**Boot log, 2026-11-30 (operator, from the Render dashboard; closes the first item above).**
+
+```
+snapshot: datadir already has db/; skipping restore (set RETH_SNAPSHOT_FORCE=1 to replace)
+op-reth pin ok: op-reth Version: 2.10.0 / Commit SHA: 65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf
+op-node pin ok: v1.21.0 commit 2ad37990
+```
+
+Still not checked: a manual restart after the deploy, and SettlementOS `/api/networks`.
+
 
 Next free R-id is **R-0037**.
