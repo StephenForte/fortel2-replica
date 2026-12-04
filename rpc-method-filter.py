@@ -15,6 +15,9 @@ MR-2 adaptations in this repo (keep in sync when pulling fixes from ForteL2):
   - JSON-RPC notifications (no "id") never get a Response object, including rejects
   - HTTP/1.1 keep-alive: unread/oversize bodies close the connection (no smuggle)
   - Chunk-size lines, trailers, and trailer count share MAX_BODY_BYTES / line caps
+  - fortel2_versions lives in SEQUENCER_HOST_VERSION_METHODS, not ALLOWED_METHODS,
+    and is forwarded only when the upstream is remote (sequencer-read). A
+    loopback upstream (the replica) rejects it with -32601
 
 Fixes for the filter logic must be applied in BOTH repos (ForteL2 first, then here).
 
@@ -115,6 +118,11 @@ ALLOWED_METHODS: frozenset[str] = _T5_D1_ALLOWED_METHODS - frozenset(
     {"eth_sendRawTransaction"}
 )
 
+# VER-2: sequencer-host component versions. Not part of the public read
+# allowlist (the replica's loopback op-reth does not implement it). Forwarded
+# only when this process's upstream is remote — the sequencer-read door.
+SEQUENCER_HOST_VERSION_METHODS: frozenset[str] = frozenset({"fortel2_versions"})
+
 JSONRPC_METHOD_NOT_FOUND = -32601
 JSONRPC_INVALID_REQUEST = -32600
 JSONRPC_PARSE_ERROR = -32700
@@ -144,6 +152,26 @@ def _env(name: str, default: str = "") -> str:
 def is_method_allowed(method: Any) -> bool:
     """True only when method is an exact allowlisted string."""
     return isinstance(method, str) and method in ALLOWED_METHODS
+
+
+def _remote_upstream() -> bool:
+    """True only after startup has classified the upstream as remote."""
+    return STATE is not None and STATE.remote
+
+
+def is_method_forwarded(method: Any) -> bool:
+    """Public allowlist always; sequencer-host methods only on a remote upstream.
+
+    Exact string match. Prefix, case, and whitespace variants stay rejected
+    on both doors, and the sequencer-host set is never consulted for them.
+    """
+    if is_method_allowed(method):
+        return True
+    return (
+        isinstance(method, str)
+        and method in SEQUENCER_HOST_VERSION_METHODS
+        and _remote_upstream()
+    )
 
 
 def is_jsonrpc_notification(obj: Any) -> bool:
@@ -178,7 +206,7 @@ def filter_single(obj: Any) -> Any:
         if notif:
             return OMIT_RESPONSE
         return reject_response(req_id, "invalid request: method must be a string", JSONRPC_INVALID_REQUEST)
-    if not is_method_allowed(method):
+    if not is_method_forwarded(method):
         if notif:
             return OMIT_RESPONSE
         return reject_response(req_id, f"method not allowed: {method}", JSONRPC_METHOD_NOT_FOUND)
@@ -583,6 +611,11 @@ def self_test() -> None:
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+    assert "fortel2_versions" not in ALLOWED_METHODS
+    assert "fortel2_versions" not in _T5_D1_ALLOWED_METHODS
+    assert SEQUENCER_HOST_VERSION_METHODS == frozenset({"fortel2_versions"})
+    assert is_method_allowed("fortel2_versions") is False
+    assert is_method_forwarded("fortel2_versions") is False
     assert is_method_allowed("eth_blockNumber") is True
     # MR-2: write method present in T5-D1 source set, stripped for public reads.
     assert "eth_sendRawTransaction" in _T5_D1_ALLOWED_METHODS
@@ -735,6 +768,17 @@ def self_test() -> None:
     )
     assert status == 200
     assert json.loads(payload)["error"]["code"] == JSONRPC_METHOD_NOT_FOUND
+    assert seen == []
+
+    # Loopback upstream (this self-test's op-reth stand-in) must not see it.
+    status, payload, _ctype = handle_jsonrpc_body(
+        b'{"jsonrpc":"2.0","id":8,"method":"fortel2_versions","params":[]}',
+        "application/json",
+    )
+    assert status == 200
+    denied_versions = json.loads(payload)
+    assert denied_versions["error"]["code"] == JSONRPC_METHOD_NOT_FOUND
+    assert denied_versions["error"]["message"] == "method not allowed: fortel2_versions"
     assert seen == []
 
     status, payload, _ctype = handle_jsonrpc_body(

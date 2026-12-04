@@ -394,5 +394,265 @@ class RpcMethodFilterTests(unittest.TestCase):
                     os.environ[key] = value
 
 
+class Fortel2VersionsForwardTests(unittest.TestCase):
+    """fortel2_versions follows the upstream mode, not ALLOWED_METHODS."""
+
+    _ENV_KEYS = (
+        "L2_RPC_FILTER_UPSTREAM",
+        "L2_RPC_FILTER_REMOTE_UPSTREAM_HOSTS",
+        "CF_ACCESS_CLIENT_ID",
+        "CF_ACCESS_CLIENT_SECRET",
+    )
+
+    def _load(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "rpc_method_filter_ver2", FILTER
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _armed(self, mod, remote: bool):
+        """Set upstream mode and count urlopen calls, then put both back.
+
+        ``mod.urllib.request`` is the process-wide stdlib module. A bare
+        assignment would leak the fake into later tests (gateway ``_http``).
+        """
+        import os
+        from contextlib import contextmanager
+        from unittest.mock import patch
+
+        @contextmanager
+        def _ctx():
+            saved = {key: os.environ.get(key) for key in self._ENV_KEYS}
+            try:
+                if remote:
+                    os.environ["L2_RPC_FILTER_UPSTREAM"] = "https://fortel2-write.ente.ltd"
+                    os.environ["L2_RPC_FILTER_REMOTE_UPSTREAM_HOSTS"] = (
+                        "fortel2-write.ente.ltd"
+                    )
+                    os.environ["CF_ACCESS_CLIENT_ID"] = "testid"
+                    os.environ["CF_ACCESS_CLIENT_SECRET"] = "testsecret"
+                else:
+                    os.environ["L2_RPC_FILTER_UPSTREAM"] = "http://127.0.0.1:8546"
+                    os.environ.pop("L2_RPC_FILTER_REMOTE_UPSTREAM_HOSTS", None)
+                    os.environ.pop("CF_ACCESS_CLIENT_ID", None)
+                    os.environ.pop("CF_ACCESS_CLIENT_SECRET", None)
+                mod.STATE = mod.FilterState()
+                calls: list = []
+
+                def fake_urlopen(req, timeout=60):
+                    calls.append(req)
+                    parsed = json.loads(req.data.decode())
+                    if isinstance(parsed, list):
+                        out = [
+                            {
+                                "jsonrpc": "2.0",
+                                "id": item.get("id"),
+                                "result": {"method": item.get("method")},
+                            }
+                            for item in parsed
+                        ]
+                    else:
+                        out = {
+                            "jsonrpc": "2.0",
+                            "id": parsed.get("id"),
+                            "result": {"method": parsed.get("method")},
+                        }
+                    payload = json.dumps(out).encode()
+
+                    class _Resp:
+                        status = 200
+                        headers = {"Content-Type": "application/json"}
+
+                        def read(self):
+                            return payload
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *_exc):
+                            return False
+
+                    return _Resp()
+
+                with patch.object(mod.urllib.request, "urlopen", fake_urlopen):
+                    try:
+                        yield calls
+                    finally:
+                        mod.STATE = None
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+        return _ctx()
+
+    def _post(self, mod, body):
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        status, payload, _ctype = mod.handle_jsonrpc_body(raw, "application/json")
+        parsed = json.loads(payload.decode()) if payload else None
+        return status, parsed
+
+    def test_fortel2_versions_set_is_not_in_the_allowlist(self):
+        mod = self._load()
+        self.assertEqual(frozenset({"fortel2_versions"}), mod.SEQUENCER_HOST_VERSION_METHODS)
+        self.assertNotIn("fortel2_versions", mod.ALLOWED_METHODS)
+        self.assertNotIn("fortel2_versions", mod._T5_D1_ALLOWED_METHODS)
+        self.assertTrue(mod.SEQUENCER_HOST_VERSION_METHODS.isdisjoint(mod.ALLOWED_METHODS))
+        self.assertFalse(mod.is_method_allowed("fortel2_versions"))
+        self.assertFalse(mod.is_method_forwarded("fortel2_versions"))
+
+    def test_remote_upstream_forwards_fortel2_versions_alone_and_in_a_batch(self):
+        import urllib.request
+
+        mod = self._load()
+        original_urlopen = urllib.request.urlopen
+        with self._armed(mod, remote=True) as calls:
+            self.assertIsNot(urllib.request.urlopen, original_urlopen)
+            self.assertTrue(mod.STATE.remote)
+            status, parsed = self._post(
+                mod,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "fortel2_versions",
+                    "params": [],
+                },
+            )
+            self.assertEqual(200, status)
+            self.assertEqual(1, len(calls))
+            forwarded = json.loads(calls[0].data.decode())
+            self.assertEqual("fortel2_versions", forwarded["method"])
+            self.assertEqual(3, forwarded["id"])
+            self.assertEqual("https://fortel2-write.ente.ltd", calls[0].full_url)
+            self.assertEqual("POST", calls[0].get_method())
+            self.assertEqual(3, parsed["id"])
+            self.assertEqual("fortel2_versions", parsed["result"]["method"])
+
+            calls.clear()
+            batch = [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "fortel2_versions",
+                    "params": [],
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "eth_blockNumber",
+                    "params": [],
+                },
+            ]
+            status, parsed = self._post(mod, batch)
+            self.assertEqual(200, status)
+            self.assertEqual(1, len(calls))
+            forwarded_batch = json.loads(calls[0].data.decode())
+            self.assertEqual(
+                ["fortel2_versions", "eth_blockNumber"],
+                [item["method"] for item in forwarded_batch],
+            )
+            self.assertEqual([4, 5], [item["id"] for item in parsed])
+            self.assertEqual(
+                ["fortel2_versions", "eth_blockNumber"],
+                [item["result"]["method"] for item in parsed],
+            )
+        self.assertIs(urllib.request.urlopen, original_urlopen)
+
+    def test_loopback_upstream_rejects_fortel2_versions(self):
+        mod = self._load()
+        with self._armed(mod, remote=False) as calls:
+            self.assertFalse(mod.STATE.remote)
+            status, parsed = self._post(
+                mod,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "fortel2_versions",
+                    "params": [],
+                },
+            )
+            self.assertEqual(200, status)
+            self.assertEqual([], calls)
+            self.assertEqual(mod.JSONRPC_METHOD_NOT_FOUND, parsed["error"]["code"])
+            self.assertEqual(
+                "method not allowed: fortel2_versions",
+                parsed["error"]["message"],
+            )
+
+            calls.clear()
+            status, parsed = self._post(
+                mod,
+                [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "eth_blockNumber",
+                        "params": [],
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 8,
+                        "method": "fortel2_versions",
+                        "params": [],
+                    },
+                ],
+            )
+            self.assertEqual(200, status)
+            self.assertEqual(1, len(calls))
+            self.assertEqual(
+                "eth_blockNumber",
+                json.loads(calls[0].data.decode())["method"],
+            )
+            self.assertEqual("eth_blockNumber", parsed[0]["result"]["method"])
+            self.assertEqual(mod.JSONRPC_METHOD_NOT_FOUND, parsed[1]["error"]["code"])
+            self.assertEqual(
+                "method not allowed: fortel2_versions",
+                parsed[1]["error"]["message"],
+            )
+
+    def test_version_variants_and_send_raw_rejected_on_both_doors(self):
+        methods = (
+            "fortel2_versions_extra",
+            "Fortel2_versions",
+            "fortel2_versions ",
+            "eth_sendRawTransaction",
+        )
+        for remote in (False, True):
+            mod = self._load()
+            with self._armed(mod, remote=remote) as calls:
+                for method in methods:
+                    calls.clear()
+                    status, parsed = self._post(
+                        mod,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 9,
+                            "method": method,
+                            "params": [],
+                        },
+                    )
+                    self.assertEqual(200, status, method)
+                    self.assertEqual([], calls, method)
+                    self.assertEqual(
+                        mod.JSONRPC_METHOD_NOT_FOUND,
+                        parsed["error"]["code"],
+                        method,
+                    )
+                    self.assertEqual(
+                        f"method not allowed: {method}",
+                        parsed["error"]["message"],
+                        method,
+                    )
+                    self.assertNotIn(method, mod.SEQUENCER_HOST_VERSION_METHODS)
+                    self.assertNotIn(method, mod.ALLOWED_METHODS)
+
+
 if __name__ == "__main__":
     unittest.main()

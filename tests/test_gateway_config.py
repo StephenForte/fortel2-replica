@@ -629,6 +629,21 @@ class StatusPageTests(unittest.TestCase):
         self.assertEqual([pinned.group(1)], found)
         self.assertIn('PIN_OP_NODE_VERSION + " (pinned)"', html)
 
+    def test_status_host_versions_are_documented_on_the_sequencer_origin(self):
+        """Batcher, proposer, and sequencer op-node rows come from fortel2_versions."""
+        html = self.PAGE.read_text(encoding="utf-8")
+        self.assertIn('<dt>op-node</dt><dd id="seq-opnode">', html)
+        self.assertIn('<dt>op-batcher</dt><dd id="bat-opbatcher">', html)
+        self.assertIn('<dt>op-proposer</dt><dd id="pro-opproposer">', html)
+        self.assertIn('"fortel2_versions"', html)
+        readme = (GATEWAY / "README.md").read_text(encoding="utf-8")
+        status_section = readme.split("## Bridge", 1)[0]
+        self.assertIn("fortel2_versions", status_section)
+        self.assertIn("last started on the sequencer host", status_section)
+        self.assertIn("op-batcher", status_section)
+        self.assertIn("op-proposer", status_section)
+        self.assertIn("op-node", status_section)
+
 
 class BridgeRouteStaticTests(unittest.TestCase):
     """Gateway routing for the static /bridge page. Existing tests stay as they are."""
