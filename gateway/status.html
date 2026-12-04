@@ -10,6 +10,10 @@
     replica   — this origin, POST /  (method filter behind the gateway)
     sequencer — https://fortel2-sequencer-rpc.onrender.com (filtered tip, R-0009)
     L1        — https://ethereum-sepolia-rpc.publicnode.com (free; never QuickNode)
+  Execution-client versions are a separate web3_clientVersion read of the
+  replica and sequencer origins above, at most once a minute, and not part
+  of the health batch. The replica op-node line is PIN_OP_NODE_VERSION from
+  entrypoint-reth.sh, not a live read. No fourth origin.
   Served as a static file by gateway/nginx.conf.template `location = /status`.
   The CSP there lists exactly these three origins; change both together.
   Addresses below must match config/rollup.json (tests/test_gateway_config.py).
@@ -110,6 +114,7 @@ footer { margin-top: 18px; color: var(--muted); font-size: 12px; }
         <dt>Finalized</dt><dd id="seq-finalized">–</dd>
         <dt>Unsafe − safe</dt><dd id="seq-lag">–</dd>
         <dt>Block interval</dt><dd id="seq-interval">–</dd>
+        <dt>Client</dt><dd id="seq-client">–</dd>
       </dl>
     </section>
 
@@ -121,6 +126,8 @@ footer { margin-top: 18px; color: var(--muted); font-size: 12px; }
         <dt>Finalized</dt><dd id="rep-finalized">–</dd>
         <dt>Behind sequencer tip</dt><dd id="rep-behind">–</dd>
         <dt>vs sequencer safe</dt><dd id="rep-vs-safe">–</dd>
+        <dt>Client</dt><dd id="rep-client">–</dd>
+        <dt>op-node</dt><dd id="rep-opnode">–</dd>
       </dl>
     </section>
 
@@ -622,6 +629,87 @@ function settleInitial(tx, head, stopped) {
 }
 /* TX_GRID_LOGIC_END */
 
+/* VERSION_LOGIC_START */
+// Separate from the health batch. A failure here must not change sequencer
+// or replica block state, and must not add an errors-panel entry.
+const VERSION_UNAVAILABLE = "–";
+const PIN_OP_NODE_VERSION = "v1.21.0";
+const VERSION_INTERVAL_MS = 60000;
+const VERSION_TIMEOUT_MS = 8000;
+
+function formatClientVersion(raw) {
+  try {
+    if (typeof raw !== "string" || raw.length === 0) return VERSION_UNAVAILABLE;
+    const match = /^([A-Za-z0-9][A-Za-z0-9._-]*)\/(v\d+\.\d+\.\d+)(?=$|[-/])/.exec(raw);
+    if (!match) return VERSION_UNAVAILABLE;
+    return match[1] + " " + match[2];
+  } catch (err) {
+    return VERSION_UNAVAILABLE;
+  }
+}
+
+const clientVersions = {
+  sequencer: { text: VERSION_UNAVAILABLE, raw: "", at: null, inflight: false },
+  replica: { text: VERSION_UNAVAILABLE, raw: "", at: null, inflight: false },
+};
+
+async function readClientVersion(url, fetcher) {
+  const ctrl = typeof AbortController === "undefined" ? null : new AbortController();
+  let timer = null;
+  if (ctrl) {
+    timer = setTimeout(() => ctrl.abort(), VERSION_TIMEOUT_MS);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  }
+  try {
+    const res = await fetcher(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "web3_clientVersion", params: [] }),
+      cache: "no-store",
+      signal: ctrl ? ctrl.signal : undefined,
+    });
+    if (!res || !res.ok) throw new Error("version http");
+    const out = await res.json();
+    if (!out || typeof out !== "object" || Array.isArray(out) || out.error) return null;
+    return out.result;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function pollClientVersion(key, url, now, fetcher) {
+  const slot = clientVersions[key];
+  if (!slot || slot.inflight) return;
+  if (slot.at != null && now - slot.at < VERSION_INTERVAL_MS) return;
+  slot.at = now;
+  slot.inflight = true;
+  try {
+    let raw = null;
+    try {
+      raw = await readClientVersion(url, fetcher);
+    } catch (err) {
+      raw = null;
+    }
+    const shown = formatClientVersion(raw);
+    if (shown !== VERSION_UNAVAILABLE) {
+      slot.text = shown;
+      slot.raw = raw;
+    }
+  } finally {
+    slot.inflight = false;
+  }
+}
+
+async function pollClientVersions(nowMs) {
+  const now = typeof nowMs === "number" ? nowMs : Date.now();
+  const fetcher = fetch;
+  await Promise.all([
+    pollClientVersion("sequencer", CFG.sequencer, now, fetcher),
+    pollClientVersion("replica", CFG.replica, now, fetcher),
+  ]);
+}
+/* VERSION_LOGIC_END */
+
 // ---------- pollers ----------
 function headOf(b) { return b ? { number: hex(b.number), timestamp: hex(b.timestamp) } : null; }
 
@@ -850,6 +938,18 @@ const short = (h) => (h ? `${h.slice(0, 10)}…${h.slice(-6)}` : "–");
 function set(id, text) { $(id).textContent = text; }
 function pill(id, cls, text) { const el = $(id); el.className = "pill " + (cls || ""); el.textContent = text; }
 
+function paintVersion(id, slot) {
+  const el = $(id);
+  el.textContent = slot.text;
+  el.setAttribute("title", slot.raw || "");
+}
+
+function renderVersions() {
+  paintVersion("seq-client", clientVersions.sequencer);
+  paintVersion("rep-client", clientVersions.replica);
+  set("rep-opnode", PIN_OP_NODE_VERSION + " (pinned)");
+}
+
 function render() {
   const d = build();
   const sleeping = d.devSleep.active;
@@ -921,6 +1021,7 @@ function render() {
   set("live-text", document.hidden ? "paused (tab hidden)"
     : fresh ? `live · updated ${new Date(S.lastOk).toLocaleTimeString()}` : "waiting for data…");
   set("json", JSON.stringify(d, null, 2));
+  renderVersions();
   refreshTxAges();
 }
 
@@ -1315,7 +1416,18 @@ function loop(fn, ms, errKey) {
   setInterval(tick, ms);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 }
+function startVersionPolling() {
+  const tick = () => {
+    if (document.hidden) return;
+    pollClientVersions().then(renderVersions).catch(() => {});
+  };
+  renderVersions();
+  tick();
+  setInterval(tick, VERSION_INTERVAL_MS);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
+}
 wireTxControls();
+startVersionPolling();
 loop(pollL2, CFG.poll.l2Ms, null);
 loop(pollBatcher, CFG.poll.l1Ms, "l1_batcher");
 loop(pollProposer, CFG.poll.proposerMs, "l1_proposer");

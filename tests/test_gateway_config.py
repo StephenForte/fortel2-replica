@@ -619,6 +619,16 @@ class StatusPageTests(unittest.TestCase):
         self.assertIn('cellText(row.method == null ? "–" : row.method)', html)
         self.assertIn("/^0x[0-9a-fA-F]{8,}/", html)
 
+    def test_replica_op_node_pin_matches_entrypoint(self):
+        """Status page op-node constant stays locked to entrypoint-reth.sh."""
+        html = self.PAGE.read_text(encoding="utf-8")
+        entry = (ROOT / "entrypoint-reth.sh").read_text(encoding="utf-8")
+        pinned = re.search(r"^PIN_OP_NODE_VERSION='([^']+)'", entry, re.M)
+        self.assertIsNotNone(pinned, "PIN_OP_NODE_VERSION missing from entrypoint-reth.sh")
+        found = re.findall(r'const PIN_OP_NODE_VERSION = "([^"]*)";', html)
+        self.assertEqual([pinned.group(1)], found)
+        self.assertIn('PIN_OP_NODE_VERSION + " (pinned)"', html)
+
 
 class BridgeRouteStaticTests(unittest.TestCase):
     """Gateway routing for the static /bridge page. Existing tests stay as they are."""
