@@ -10,8 +10,8 @@
 # L1_RPC_KIND, RETH_CROSS_BLOCK_CACHE_MB, RETH_RPC_CACHE_MAX_BLOCKS.
 # Schedule / JWT_SECRET / OP_NODE_GOMEMLIMIT are Render-only.
 #
-# Official op-node images are distroless (no /bin/sh). op-reth v2.10.0 is the
-# Wolfi image pinned below (R-0036) (its own libc). Init + start stay in the command
+# Official op-node images are distroless (no /bin/sh). op-reth v2.11.0 is the
+# Wolfi image pinned below (R-0037) (its own libc). Init + start stay in the command
 # list so this service does not need the replica entrypoint.
 # Render image (Dockerfile.reth). Do not point a Web Service at it:
 #   docker compose --profile render build replica-reth
@@ -24,7 +24,7 @@ services:
       dockerfile: Dockerfile.reth
 
   op-reth:
-    image: us-docker.pkg.dev/oplabs-tools-artifacts/images/op-reth:v2.10.0@sha256:885007dce21382f44269734c7b02f065c8cbc12c7b18c3aeb35e1e93cc045997
+    image: us-docker.pkg.dev/oplabs-tools-artifacts/images/op-reth:v2.11.0@sha256:f0c8d8932848b4ea5f970c77989c26e4753cbba714479cad018b1b711350db0c
     volumes:
       - reth-data:/data
       - ./config/genesis.json:/config/genesis.json:ro
@@ -53,7 +53,7 @@ services:
       - "127.0.0.1:9545:8545"
 
   op-node:
-    image: us-docker.pkg.dev/oplabs-tools-artifacts/images/op-node:v1.21.0@sha256:edd773e1351823b8ec950b59c5382b11d4032d3f8503dfc11caa5f23924e3b84
+    image: us-docker.pkg.dev/oplabs-tools-artifacts/images/op-node:v1.22.0@sha256:78aca3c5c2f9f075199a17c2bb12f116d89a14a71812aa0367aa5994ea42c88f
     depends_on:
       - op-reth
     volumes:

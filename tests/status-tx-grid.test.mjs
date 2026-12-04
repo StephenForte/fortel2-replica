@@ -521,9 +521,9 @@ test("client version parsing yields a name and version, or the unavailable dash"
   const api = loadVersions({}, () => Promise.reject(new Error("unused")));
   const dash = api.VERSION_UNAVAILABLE;
   assert.equal(dash, "\u2013");
-  assert.equal(api.formatClientVersion("op-reth/v2.10.0-65e80332/aarch64-macos"), "op-reth v2.10.0");
-  assert.equal(api.formatClientVersion("op-reth/v2.10.0-65e80332/x86_64-linux"), "op-reth v2.10.0");
-  for (const raw of ["noslash", "", null, undefined, 2, { result: "op-reth/v2.10.0" }]) {
+  assert.equal(api.formatClientVersion("op-reth/v2.11.0-f3c48c1d/aarch64-macos"), "op-reth v2.11.0");
+  assert.equal(api.formatClientVersion("op-reth/v2.11.0-f3c48c1d/x86_64-linux"), "op-reth v2.11.0");
+  for (const raw of ["noslash", "", null, undefined, 2, { result: "op-reth/v2.11.0" }]) {
     assert.doesNotThrow(() => api.formatClientVersion(raw));
     assert.equal(api.formatClientVersion(raw), dash);
   }
@@ -600,7 +600,7 @@ test("an unexpected or failed version read keeps the last good value", async () 
   const state = { seq: { n: 1 }, rep: { n: 2 }, errors: {} };
   const before = structuredClone(state);
   let mode = "good";
-  const raw = "op-reth/v2.10.0-65e80332/aarch64-macos";
+  const raw = "op-reth/v2.11.0-f3c48c1d/aarch64-macos";
   const fetchImpl = () => {
     if (mode === "good") {
       return Promise.resolve({
@@ -627,14 +627,14 @@ test("an unexpected or failed version read keeps the last good value", async () 
   };
   const api = loadVersions(state, fetchImpl);
   await api.pollClientVersions(10_000);
-  assert.equal(api.clientVersions.sequencer.text, "op-reth v2.10.0");
-  assert.equal(api.clientVersions.replica.text, "op-reth v2.10.0");
+  assert.equal(api.clientVersions.sequencer.text, "op-reth v2.11.0");
+  assert.equal(api.clientVersions.replica.text, "op-reth v2.11.0");
   assert.equal(api.clientVersions.sequencer.raw, raw);
   for (const next of ["odd", "rpc-error", "http", "timeout"]) {
     mode = next;
     await api.pollClientVersions(10_000 + api.VERSION_INTERVAL_MS * (["odd", "rpc-error", "http", "timeout"].indexOf(next) + 1));
-    assert.equal(api.clientVersions.sequencer.text, "op-reth v2.10.0", next);
-    assert.equal(api.clientVersions.replica.text, "op-reth v2.10.0", next);
+    assert.equal(api.clientVersions.sequencer.text, "op-reth v2.11.0", next);
+    assert.equal(api.clientVersions.replica.text, "op-reth v2.11.0", next);
     assert.equal(api.clientVersions.sequencer.raw, raw, next);
   }
   assert.deepEqual(state, before);
@@ -651,13 +651,13 @@ const MEASURED_HOST_VERSIONS = {
   schema: 1,
   components: {
     "op-reth": {
-      version: "v2.10.0",
-      raw: "op-reth Version: 2.10.0 Commit SHA: 65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf",
+      version: "v2.11.0",
+      raw: "op-reth Version: 2.11.0 Commit SHA: f3c48c1da1119dcacdd824798737b26e3998a1e2",
       started_at: 1796347956,
     },
     "op-node": {
-      version: "v1.21.0",
-      raw: "op-node version v1.21.0-2ad37990-1795437234",
+      version: "v1.22.0",
+      raw: "op-node version v1.22.0-f3c48c1d-1795708719",
       started_at: 1796347957,
     },
     "op-batcher": {
@@ -696,7 +696,7 @@ test("fortel2_versions parser accepts schema 1 versions and rejects the rest", (
   const api = loadHostVersions({}, () => Promise.reject(new Error("unused")));
   const dash = api.VERSION_UNAVAILABLE;
   const parsed = api.parseHostVersions(MEASURED_HOST_VERSIONS);
-  assert.equal(parsed["op-node"].text, "v1.21.0");
+  assert.equal(parsed["op-node"].text, "v1.22.0");
   assert.equal(parsed["op-batcher"].text, "v1.18.1");
   assert.equal(parsed["op-proposer"].text, "v1.18.0");
   assert.equal(parsed["op-node"].raw, MEASURED_HOST_VERSIONS.components["op-node"].raw);
@@ -722,7 +722,7 @@ test("fortel2_versions parser accepts schema 1 versions and rejects the rest", (
     ["null", null],
     ["undefined", undefined],
     ["number", 1],
-    ["string", "v1.21.0"],
+    ["string", "v1.22.0"],
     ["array", []],
     ["missing components", { schema: 1 }],
     ["null components", { schema: 1, components: null }],
@@ -842,7 +842,7 @@ test("a rejected fortel2_versions read leaves health state unchanged and is one 
 
   mode = "good";
   await api.pollHostVersions(30_000 + api.VERSION_INTERVAL_MS * 2);
-  assert.equal(api.hostComponentVersions["op-node"].text, "v1.21.0");
+  assert.equal(api.hostComponentVersions["op-node"].text, "v1.22.0");
   assert.equal(api.hostComponentVersions["op-batcher"].text, "v1.18.1");
   assert.equal(api.hostComponentVersions["op-proposer"].text, "v1.18.0");
   assert.equal(

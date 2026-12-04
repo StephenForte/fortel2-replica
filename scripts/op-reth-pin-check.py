@@ -24,17 +24,10 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-# Whole lines from `op-reth --version` stdout inside the v2.10.0 Wolfi image
-# (R-0036). Clap prefixes the binary name to op-version's long version, so
-# the first line is "op-reth Version: 2.10.0", not the underlying reth
-# "Version: 2.7.0" block also embedded in the binary. This commit is
-# 65e80332…. op-node's commit is 2ad37990… and must not satisfy this check.
-# The v2.9.0 lines ("op-reth Version: 2.9.0" / 72fcf947…), a same-commit
-# release candidate ("op-reth Version: 2.10.0-rc.4"), "2.10.00", "2.10.1",
-# and "2.1.0" do not match. A trailing character or a bare tag does not
-# match either.
-VERSION_LINE = "op-reth Version: 2.10.0"
-COMMIT_LINE = "Commit SHA: 65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf"
+# R-0037. Both clients share this commit. Match the full op-reth banner
+# and full SHA to distinguish the release from v2.11.0-rc.1.
+VERSION_LINE = "op-reth Version: 2.11.0"
+COMMIT_LINE = "Commit SHA: f3c48c1da1119dcacdd824798737b26e3998a1e2"
 
 # Flags entrypoint-reth.sh passes to op-reth. init and node help are combined.
 ENTRYPOINT_FLAGS = (

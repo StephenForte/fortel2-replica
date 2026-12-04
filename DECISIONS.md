@@ -1313,3 +1313,36 @@ Still not checked: a manual restart after the deploy, and SettlementOS `/api/net
 
 
 Next free R-id is **R-0037**.
+
+## R-0037 — replica op-reth v2.11.0 + op-node v1.22.0
+
+*2026-12-04 · supersedes the R-0036 image pins.*
+
+**Why.** The sequencer moved to these releases at 08:47 Pacific on December 4 (ForteL2 D-0180). The verifier follows with the same chain 852 genesis and rollup file. The gateway displays the new op-node pin.
+
+**Registry measurements.** Using the anonymous pull token and OCI index GET described in R-0036, all four tags returned HTTP 200. Each index body’s SHA-256 matched its Docker-Content-Digest header. Each index carried revision `f3c48c1da1119dcacdd824798737b26e3998a1e2`. The linux/amd64 descriptor is listed separately from the multi-platform index used in both image files.
+
+| Tag | Index SHA-256 | linux/amd64 SHA-256 | Annotated Git tag object |
+| --- | --- | --- | --- |
+| op-reth:v2.11.0 | f0c8d8932848b4ea5f970c77989c26e4753cbba714479cad018b1b711350db0c | 4e43712cfc725d1d3fec797d24f62a65bdf3d3ac05ecccaf245d626cb5b73813 | 24cb801a8b9473e6e20908099e72faa97771b7a2 |
+| op-node:v1.22.0 | 78aca3c5c2f9f075199a17c2bb12f116d89a14a71812aa0367aa5994ea42c88f | 1b7c79aee34f3226a02b965629aaf9726c5236f7f131c3187664c8504cc81e80 | 0452c554450aeb23cfad671b5a40a5c1438a4ca7 |
+| op-reth:v2.11.0-rc.1 | 6ba9790d902f701546fc998355987dfa9210e08c8785fdbb6551330a00e181e9 | 8c41dd2f426ff5e3c59c1b10b95a519bc94adf0488df0d55482a6eb0081a2c13 | cd830eb933cafb494e0f9ff1b37bf1373d646523 |
+| op-node:v1.22.0-rc.2 | 8dc4c833d20f33bae41a6e6f1813a6e595438c4179dc8dd5398f29fb31f2f518 | 85492845cb97c6ad324dddde4dd59488237530b68406dce5bc5b2dc57d1ef6ba | 361e1e14c54f06024877dcb23ed9bd15425d6110 |
+
+Independent `git ls-remote --tags` reads of the Optimism repository peeled all four objects to the revision above. The reth linux/amd64 manifest and config body hashes matched their descriptors. The config’s user, entrypoint, command and environment are recorded in Dockerfile.reth. Both startup checks require a release version as well as a commit because each candidate shares its release commit.
+
+**Release review.** Chain 852 uses custom files. The Lagoon schedules, OP/Unichain interop pairs, supernode follow requirement and removal of the Boba/Celo built-in genesis specs do not apply. Neither Lagoon nor Karst is scheduled here. [op-reth release](https://github.com/ethereum-optimism/optimism/releases/tag/op-reth/v2.11.0) · [op-node release](https://github.com/ethereum-optimism/optimism/releases/tag/op-node/v1.22.0)
+
+- op-reth updates the OP fork of reth to op-v2.8.1-0, inheriting networking, storage, trie and RPC fixes. Inspection of the entrypoint, Compose and Render configuration found no `--ws.origins` or `--txpool.minimum-priority-fee`. The new origin checks and legacy/EIP-2930 fee-floor enforcement require those options.
+- Both starts pass `--rpc.gascap=60000000`. Calls omitting gas now honor that cap. The binary changes JavaScript tracer timeouts and cancellation, empty-account output and Parity trace results. Public reads use the method filter. The single-container EL binds loopback, where reth now serves uncompressed HTTP responses.
+- Metrics now cap concurrent requests at four, support gzip and rename trie cursor duration histograms. Neither start requests the metrics endpoint. Both omit `--engine.storage-worker-count` and `--engine.account-worker-count`, so proof workers use automatic per-block sizing. Startup does not invoke the offline prune, stage drop or db clear commands that now fail on unreadable configuration.
+- The three configuration sources omit all four rejected flags (`--snap.v2`, `--cpu-cores`, `--engine.prewarm-reuse`, `--debug.lazy-kzg-settings`) and the prewarm environment override. The engine retries an Isthmus withdrawals-root storage failure via an error response. Neither start sets a custom prune minimum distance for the storage-v2 restart panic case or enables conditional transaction submission, whose expiry handling changed.
+- op-node handles a missing engine payload, null L1 receipt log, null follow-source sync status, missing Isthmus withdrawals root in an output-root query, and missing L1 base fee as errors. The verifier derives from Sepolia and omits `--l2.follow.source`. Both starts disable P2P. The libp2p 0.52.0 and pubsub 0.18.0 updates require no new flags.
+
+**Rollback.** Revert the pin change to restore the R-0036 release indexes, then use the operator’s manual deployment procedure. Downgrade compatibility with a disk already opened by v2.11.0 is unverified. Use the existing snapshot recovery procedure if the older client cannot reopen it.
+
+**CI.** The PR’s Tests workflow builds and boot-smokes the linux/amd64 image, exercises both pin checks, and runs the Python, status-grid and bridge suites. Security scans run separately.
+
+**Deploy.** Not done. The operator owns the D-0152 canary decision and deployment after review.
+
+Next free R-id is **R-0038**.
