@@ -6,26 +6,25 @@
 # are comments only — do not float off the digest. The runtime base is the
 # pinned op-reth image itself (Wolfi, glibc 2.44). The entrypoint asserts
 # the whole-line pin in scripts/op-reth-pin-check.py and fails closed
-# otherwise. op-node must report `op-node version v1.21.0-2ad37990-…`
-# (R-0036; supersedes the op-node half of R-0034). The entrypoint matches
-# that whole prefix and fails closed otherwise. op-reth's commit is
-# 65e80332…, not op-node's.
+# otherwise. op-node must report `op-node version v1.22.0-f3c48c1d-…`
+# (R-0037). Both releases derive from commit f3c48c1d.
 #
 # OP Labs op-node images are distroless (no /bin/sh). Do not RUN shell
 # commands on that image — copy the binary into this runtime. op-geth is
 # not in this image.
 #
-# Base image config, re-fetched 2026-11-30 (linux/amd64 config blob
-# sha256:f23607e78d23870260644b777738a7e401820eace15e335d91cc2840b0996c46):
+# Base image config, re-fetched 2026-12-04 (linux/amd64 config blob
+# sha256:de4f64c2c032d1fad7b5778d352f3ccabb2e636b176458218bc8952830a6bc47):
 #   User: "0"
 #   Entrypoint: ["/usr/local/bin/op-reth"]
 #   Cmd: null
-#   Env PATH and SSL_CERT_FILE
-# Those are overridden explicitly below. USER fortel2 is uid/gid 10001
+#   Env PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin
+#       SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+# The runtime inherits SSL_CERT_FILE and extends PATH. USER fortel2 is uid/gid 10001
 # because the live /data disk is owned by 10001.
 
-FROM us-docker.pkg.dev/oplabs-tools-artifacts/images/op-node:v1.21.0@sha256:edd773e1351823b8ec950b59c5382b11d4032d3f8503dfc11caa5f23924e3b84 AS node
-FROM us-docker.pkg.dev/oplabs-tools-artifacts/images/op-reth:v2.10.0@sha256:885007dce21382f44269734c7b02f065c8cbc12c7b18c3aeb35e1e93cc045997 AS reth
+FROM us-docker.pkg.dev/oplabs-tools-artifacts/images/op-node:v1.22.0@sha256:78aca3c5c2f9f075199a17c2bb12f116d89a14a71812aa0367aa5994ea42c88f AS node
+FROM us-docker.pkg.dev/oplabs-tools-artifacts/images/op-reth:v2.11.0@sha256:f0c8d8932848b4ea5f970c77989c26e4753cbba714479cad018b1b711350db0c AS reth
 
 # Runtime. Same digest as `AS reth` (the only copy of the pin).
 FROM reth
@@ -44,9 +43,8 @@ FROM reth
 #     hash, method filter, healthcheck, and L1 router
 #   tzdata — zoneinfo America/Los_Angeles for the L1 router
 #   zstd — `command -v zstd` and GNU tar's zstd program
-# Already in the base, not reinstalled: ca-certificates 20261020-r0,
-# ca-certificates-bundle 20261020-r0, busybox 1.38.0-r3, glibc 2.44-r13
-# (sh, sed -E, grep -E, awk, sha256sum, mktemp, id, dirname).
+# Base packages from the release layer: ca-certificates and ca-certificates-bundle
+# 20261020-r1, busybox 1.38.0-r4, and glibc-2.44 2.44-r31.
 # apk purges the local op-reth package and removes /usr/local/bin with it.
 # The binary is copied to /opt/fortel2 first (/tmp is wiped during apk add)
 # and /usr/local/bin is recreated before it is put back on PATH.

@@ -70,17 +70,16 @@ RETH_SNAPSHOT_FORCE="${RETH_SNAPSHOT_FORCE:-}"
 # op-reth pin lines live in scripts/op-reth-pin-check.py. The image copies
 # that file to /op-reth-pin-check.py. A repo checkout uses the sibling
 # scripts/ file (the unit tests). There is no heredoc fallback.
-# R-0036 (supersedes the op-node half of R-0034). op-node and op-reth do not
-# share a commit. ldflags in the pinned op-node binary:
-#   -X main.GitCommit=2ad37990e12cc9d023008aeab2c036427157efdd
-#   -X main.GitDate=1795437234
-#   -X .../op-node/version.Version=v1.21.0
+# R-0037. Both release tags peel to the same commit. ldflags in the pinned op-node binary:
+#   -X main.GitCommit=f3c48c1da1119dcacdd824798737b26e3998a1e2
+#   -X main.GitDate=1795708719
+#   -X .../op-node/version.Version=v1.22.0
 #   -X .../op-node/version.Meta=
 # urfave prints `op-node version` plus FormatVersion, which keeps 8 commit
 # chars:
-#   op-node version v1.21.0-2ad37990-1795437234
-PIN_OP_NODE_VERSION='v1.21.0'
-PIN_OP_NODE_COMMIT='2ad37990'
+#   op-node version v1.22.0-f3c48c1d-1795708719
+PIN_OP_NODE_VERSION='v1.22.0'
+PIN_OP_NODE_COMMIT='f3c48c1d'
 EXPECTED_L2_CHAIN_ID='852'
 EXPECTED_GENESIS_HASH='0xe242b1a3312b509e7df1496847f0bd0b115cb66676b1e973a355296c99e2386d'
 
@@ -271,9 +270,9 @@ if ! printf '%s\n' "$RETH_VER" | python3 "$OP_RETH_PIN_CHECK" check; then
   exit 1
 fi
 
-# Fail closed unless op-node is the R-0036 pin. One match on the whole
-# prefix, so v1.21.0-rc.4-2ad37990-… (same commit as the release),
-# v1.21.00-…, v1.20.2-72fcf947-…, and op-reth's commit 65e80332 all fail.
+# Fail closed unless op-node is the R-0037 pin. One match on the whole
+# prefix, so v1.22.0-rc.2-f3c48c1d-… (same commit as the release),
+# v1.22.00-…, v1.21.0-2ad37990-…, and earlier commits all fail.
 # The pin-ok line is printed later, next to the op-node start, so a boot
 # that never launches op-node does not claim the pin.
 if ! command -v op-node >/dev/null 2>&1; then
