@@ -653,7 +653,7 @@ const clientVersions = {
   replica: { text: VERSION_UNAVAILABLE, raw: "", at: null, inflight: false },
 };
 
-async function readClientVersion(url, fetcher) {
+async function readClientVersion(url) {
   const ctrl = typeof AbortController === "undefined" ? null : new AbortController();
   let timer = null;
   if (ctrl) {
@@ -661,7 +661,10 @@ async function readClientVersion(url, fetcher) {
     if (timer && typeof timer.unref === "function") timer.unref();
   }
   try {
-    const res = await fetcher(url, {
+    // Direct call. Copying fetch into a local and calling that local throws
+    // Illegal invocation in the browser, and the catch below would hide it
+    // as a missing version.
+    const res = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "web3_clientVersion", params: [] }),
@@ -677,7 +680,7 @@ async function readClientVersion(url, fetcher) {
   }
 }
 
-async function pollClientVersion(key, url, now, fetcher) {
+async function pollClientVersion(key, url, now) {
   const slot = clientVersions[key];
   if (!slot || slot.inflight) return;
   if (slot.at != null && now - slot.at < VERSION_INTERVAL_MS) return;
@@ -686,7 +689,7 @@ async function pollClientVersion(key, url, now, fetcher) {
   try {
     let raw = null;
     try {
-      raw = await readClientVersion(url, fetcher);
+      raw = await readClientVersion(url);
     } catch (err) {
       raw = null;
     }
@@ -702,10 +705,9 @@ async function pollClientVersion(key, url, now, fetcher) {
 
 async function pollClientVersions(nowMs) {
   const now = typeof nowMs === "number" ? nowMs : Date.now();
-  const fetcher = fetch;
   await Promise.all([
-    pollClientVersion("sequencer", CFG.sequencer, now, fetcher),
-    pollClientVersion("replica", CFG.replica, now, fetcher),
+    pollClientVersion("sequencer", CFG.sequencer, now),
+    pollClientVersion("replica", CFG.replica, now),
   ]);
 }
 /* VERSION_LOGIC_END */

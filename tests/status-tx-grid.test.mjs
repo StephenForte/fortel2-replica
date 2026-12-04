@@ -544,6 +544,9 @@ test("a rejected version read leaves health state unchanged and is limited per e
   const logic = versionLogic(html);
   assert.equal(/\bS\s*[.=]/.test(logic), false);
   assert.equal(logic.includes("rpcBatch"), false);
+  // A copied fetch() throws Illegal invocation in the browser. Call it directly.
+  assert.match(logic, /await fetch\(/);
+  assert.equal(/=\s*fetch\b/.test(logic), false);
   const poll = functionBody(html, "pollL2");
   assert.equal(poll.includes("web3_clientVersion"), false);
   assert.equal(poll.includes("pollClientVersion"), false);
@@ -585,10 +588,10 @@ test("a rejected version read leaves health state unchanged and is limited per e
 
   const one = loadVersions(state, fetchImpl);
   const beforeOne = calls.length;
-  await one.pollClientVersion("sequencer", "https://fortel2-sequencer-rpc.onrender.com", 50, fetchImpl);
-  await one.pollClientVersion("sequencer", "https://fortel2-sequencer-rpc.onrender.com", 50 + 1000, fetchImpl);
+  await one.pollClientVersion("sequencer", "https://fortel2-sequencer-rpc.onrender.com", 50);
+  await one.pollClientVersion("sequencer", "https://fortel2-sequencer-rpc.onrender.com", 50 + 1000);
   assert.equal(calls.length, beforeOne + 1);
-  await one.pollClientVersion("replica", "/", 50 + 1000, fetchImpl);
+  await one.pollClientVersion("replica", "/", 50 + 1000);
   assert.equal(calls.length, beforeOne + 2);
   assert.deepEqual(state, before);
 });
