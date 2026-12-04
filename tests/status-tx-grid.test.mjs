@@ -647,6 +647,221 @@ test("an unexpected or failed version read keeps the last good value", async () 
   assert.equal(fresh.clientVersions.replica.raw, "");
 });
 
+const MEASURED_HOST_VERSIONS = {
+  schema: 1,
+  components: {
+    "op-reth": {
+      version: "v2.10.0",
+      raw: "op-reth Version: 2.10.0 Commit SHA: 65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf",
+      started_at: 1796347956,
+    },
+    "op-node": {
+      version: "v1.21.0",
+      raw: "op-node version v1.21.0-2ad37990-1795437234",
+      started_at: 1796347957,
+    },
+    "op-batcher": {
+      version: "v1.18.1",
+      raw: "op-batcher version v1.18.1-f73158e5-1793585300",
+      started_at: 1796347957,
+    },
+    "op-proposer": {
+      version: "v1.18.0",
+      raw: "op-proposer version v1.18.0-cc9e7187-1795615638",
+      started_at: 1796347957,
+    },
+  },
+};
+
+function loadHostVersions(S, fetchImpl) {
+  const CFG = {
+    replica: "/",
+    sequencer: "https://fortel2-sequencer-rpc.onrender.com",
+    l1: "https://ethereum-sepolia-rpc.publicnode.com",
+  };
+  return new Function(
+    "S",
+    "CFG",
+    "fetch",
+    '"use strict";\n' + versionLogic(html) + `
+return {
+  parseHostVersions, pollHostVersions, hostComponentVersions, clientVersions,
+  HOST_VERSION_KEYS, VERSION_UNAVAILABLE, VERSION_INTERVAL_MS,
+};
+`,
+  )(S, CFG, fetchImpl);
+}
+
+test("fortel2_versions parser accepts schema 1 versions and rejects the rest", () => {
+  const api = loadHostVersions({}, () => Promise.reject(new Error("unused")));
+  const dash = api.VERSION_UNAVAILABLE;
+  const parsed = api.parseHostVersions(MEASURED_HOST_VERSIONS);
+  assert.equal(parsed["op-node"].text, "v1.21.0");
+  assert.equal(parsed["op-batcher"].text, "v1.18.1");
+  assert.equal(parsed["op-proposer"].text, "v1.18.0");
+  assert.equal(parsed["op-node"].raw, MEASURED_HOST_VERSIONS.components["op-node"].raw);
+  assert.equal(parsed["op-batcher"].raw, MEASURED_HOST_VERSIONS.components["op-batcher"].raw);
+  assert.equal(parsed["op-proposer"].raw, MEASURED_HOST_VERSIONS.components["op-proposer"].raw);
+  assert.equal(parsed["op-reth"], undefined);
+
+  const custom = api.parseHostVersions({
+    schema: 1,
+    components: {
+      "op-node": { version: "custom", raw: "built locally" },
+      "op-batcher": { version: "custom", raw: "" },
+      "op-proposer": { version: "custom", raw: "custom" },
+    },
+  });
+  assert.equal(custom["op-node"].text, "custom");
+  assert.equal(custom["op-node"].raw, "built locally");
+  assert.equal(custom["op-batcher"].text, "custom");
+  assert.equal(custom["op-proposer"].text, "custom");
+
+  const cases = [
+    ["schema 2", { schema: 2, components: MEASURED_HOST_VERSIONS.components }],
+    ["null", null],
+    ["undefined", undefined],
+    ["number", 1],
+    ["string", "v1.21.0"],
+    ["array", []],
+    ["missing components", { schema: 1 }],
+    ["null components", { schema: 1, components: null }],
+    ["array components", { schema: 1, components: [] }],
+  ];
+  for (const [label, result] of cases) {
+    let got;
+    assert.doesNotThrow(() => {
+      got = api.parseHostVersions(result);
+    }, label);
+    for (const key of api.HOST_VERSION_KEYS) {
+      assert.equal(got[key].text, dash, label + " " + key);
+      assert.equal(got[key].raw, "", label + " " + key);
+    }
+  }
+
+  const mixed = api.parseHostVersions({
+    schema: 1,
+    components: {
+      "op-node": null,
+      "op-batcher": { version: "<b>x</b>", raw: "<b>x</b>" },
+      "op-proposer": { version: "v1.18.0", raw: "ok" },
+      "op-reth": { version: "<b>x</b>", raw: "<b>x</b>" },
+    },
+  });
+  assert.equal(mixed["op-node"].text, dash);
+  assert.equal(mixed["op-batcher"].text, dash);
+  assert.equal(mixed["op-batcher"].raw, "");
+  assert.equal(mixed["op-proposer"].text, "v1.18.0");
+  assert.equal(mixed["op-reth"], undefined);
+
+  const logic = versionLogic(html);
+  assert.match(logic, /await fetch\(CFG\.sequencer,/);
+  assert.match(logic, /method:\s*"fortel2_versions"/);
+  assert.equal(/=\s*fetch\b/.test(logic), false);
+  const reader = functionBody(html, "readHostVersions");
+  assert.equal(reader.includes("CFG.replica"), false);
+  assert.equal(reader.includes("CFG.l1"), false);
+  assert.equal(/=\s*fetch\b/.test(reader), false);
+  const render = functionBody(html, "renderVersions");
+  assert.match(render, /paintVersion\("seq-opnode", hostComponentVersions\["op-node"\]\)/);
+  assert.match(render, /paintVersion\("bat-opbatcher", hostComponentVersions\["op-batcher"\]\)/);
+  assert.match(render, /paintVersion\("pro-opproposer", hostComponentVersions\["op-proposer"\]\)/);
+  assert.match(render, /PIN_OP_NODE_VERSION \+ " \(pinned\)"/);
+  assert.equal(render.includes("op-reth"), false);
+  assert.equal(functionBody(html, "build").includes("fortel2_versions"), false);
+  assert.equal(functionBody(html, "pollL2").includes("fortel2_versions"), false);
+  assert.match(functionBody(html, "startVersionPolling"), /pollHostVersions\(/);
+  assert.equal(/loop\(\s*pollHostVersions/.test(html), false);
+  assert.match(html, /id="seq-opnode"/);
+  assert.match(html, /id="bat-opbatcher"/);
+  assert.match(html, /id="pro-opproposer"/);
+  const paint = functionBody(html, "paintVersion");
+  assert.match(paint, /\.textContent\s*=/);
+  assert.match(paint, /\.setAttribute\(\s*"title"/);
+  assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(logic), false);
+});
+
+test("a rejected fortel2_versions read leaves health state unchanged and is one sequencer read a minute", async () => {
+  const seq = { unsafe: { number: 9 } };
+  const rep = { latest: { number: 8 } };
+  const errors = { sequencer: "asleep", l1_batcher: "no" };
+  const state = { seq, rep, errors };
+  const before = structuredClone(state);
+  const calls = [];
+  let mode = "down";
+  const fetchImpl = (url, opts) => {
+    const body = JSON.parse(opts.body);
+    calls.push({ url, body });
+    if (mode === "down") return Promise.reject(new Error("door down"));
+    if (mode === "error") {
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({ jsonrpc: "2.0", id: 1, error: { code: -32601, message: "method not allowed" } }),
+      });
+    }
+    if (mode === "odd") {
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { schema: 2, components: MEASURED_HOST_VERSIONS.components },
+        }),
+      });
+    }
+    return Promise.resolve({
+      ok: true,
+      json: async () => ({ jsonrpc: "2.0", id: 1, result: MEASURED_HOST_VERSIONS }),
+    });
+  };
+  const api = loadHostVersions(state, fetchImpl);
+  const clientsBefore = structuredClone(api.clientVersions);
+  await api.pollHostVersions(30_000);
+  assert.deepEqual(state, before);
+  assert.equal(state.seq, seq);
+  assert.equal(state.rep, rep);
+  assert.equal(state.errors, errors);
+  assert.deepEqual(api.clientVersions, clientsBefore);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://fortel2-sequencer-rpc.onrender.com");
+  assert.equal(Array.isArray(calls[0].body), false);
+  assert.equal(calls[0].body.method, "fortel2_versions");
+  assert.deepEqual(calls[0].body.params, []);
+  for (const key of api.HOST_VERSION_KEYS) {
+    assert.equal(api.hostComponentVersions[key].text, api.VERSION_UNAVAILABLE);
+    assert.equal(api.hostComponentVersions[key].raw, "");
+  }
+
+  await api.pollHostVersions(30_000 + api.VERSION_INTERVAL_MS - 1);
+  assert.equal(calls.length, 1);
+  await api.pollHostVersions(30_000 + api.VERSION_INTERVAL_MS);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, "https://fortel2-sequencer-rpc.onrender.com");
+  assert.equal(calls[1].body.method, "fortel2_versions");
+  assert.deepEqual(state, before);
+
+  mode = "good";
+  await api.pollHostVersions(30_000 + api.VERSION_INTERVAL_MS * 2);
+  assert.equal(api.hostComponentVersions["op-node"].text, "v1.21.0");
+  assert.equal(api.hostComponentVersions["op-batcher"].text, "v1.18.1");
+  assert.equal(api.hostComponentVersions["op-proposer"].text, "v1.18.0");
+  assert.equal(
+    api.hostComponentVersions["op-node"].raw,
+    MEASURED_HOST_VERSIONS.components["op-node"].raw,
+  );
+  assert.equal(api.hostComponentVersions["op-reth"], undefined);
+  const shown = structuredClone(api.hostComponentVersions);
+  for (const next of ["odd", "error", "down"]) {
+    mode = next;
+    await api.pollHostVersions(30_000 + api.VERSION_INTERVAL_MS * (["odd", "error", "down"].indexOf(next) + 3));
+    assert.deepEqual(api.hostComponentVersions, shown, next);
+    assert.deepEqual(state, before, next);
+    assert.deepEqual(api.clientVersions, clientsBefore, next);
+  }
+  assert.equal(calls.every((call) => call.url === "https://fortel2-sequencer-rpc.onrender.com"), true);
+  assert.equal(calls.every((call) => call.body.method === "fortel2_versions"), true);
+});
+
 test("head follow requests at most one batch and code lookups are chunked at 100", () => {
   assert.deepEqual(api.forwardBlockBatch(100, 103, 100), [101, 102, 103]);
   const gap = api.forwardBlockBatch(100, 250, 100);
