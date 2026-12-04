@@ -490,6 +490,163 @@ test("method column sorts with nulls last ascending and the filter matches the s
   assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(rowFn), false);
 });
 
+function versionLogic(source) {
+  const START = "/* VERSION_LOGIC_START */";
+  const END = "/* VERSION_LOGIC_END */";
+  const at = source.indexOf(START);
+  const to = source.indexOf(END);
+  assert.ok(at > 0 && to > at, "version logic markers");
+  return source.slice(at + START.length, to);
+}
+
+function loadVersions(S, fetchImpl) {
+  const CFG = {
+    replica: "/",
+    sequencer: "https://fortel2-sequencer-rpc.onrender.com",
+  };
+  return new Function(
+    "S",
+    "CFG",
+    "fetch",
+    '"use strict";\n' + versionLogic(html) + `
+return {
+  formatClientVersion, pollClientVersion, pollClientVersions,
+  clientVersions, PIN_OP_NODE_VERSION, VERSION_UNAVAILABLE, VERSION_INTERVAL_MS,
+};
+`,
+  )(S, CFG, fetchImpl);
+}
+
+test("client version parsing yields a name and version, or the unavailable dash", () => {
+  const api = loadVersions({}, () => Promise.reject(new Error("unused")));
+  const dash = api.VERSION_UNAVAILABLE;
+  assert.equal(dash, "\u2013");
+  assert.equal(api.formatClientVersion("op-reth/v2.10.0-65e80332/aarch64-macos"), "op-reth v2.10.0");
+  assert.equal(api.formatClientVersion("op-reth/v2.10.0-65e80332/x86_64-linux"), "op-reth v2.10.0");
+  for (const raw of ["noslash", "", null, undefined, 2, { result: "op-reth/v2.10.0" }]) {
+    assert.doesNotThrow(() => api.formatClientVersion(raw));
+    assert.equal(api.formatClientVersion(raw), dash);
+  }
+});
+
+test("a rejected version read leaves health state unchanged and is limited per endpoint", async () => {
+  const seq = { unsafe: { number: 3 }, safe: { number: 2 }, finalized: { number: 1 } };
+  const rep = { latest: { number: 4 }, safe: { number: 2 }, finalized: { number: 1 } };
+  const errors = { sequencer: "asleep" };
+  const state = { seq, rep, errors };
+  const before = structuredClone(state);
+  const calls = [];
+  const fetchImpl = (url, opts) => {
+    calls.push({ url, body: JSON.parse(opts.body), signal: opts.signal });
+    return Promise.reject(new Error("sequencer asleep"));
+  };
+  const api = loadVersions(state, fetchImpl);
+  const logic = versionLogic(html);
+  assert.equal(/\bS\s*[.=]/.test(logic), false);
+  assert.equal(logic.includes("rpcBatch"), false);
+  // A copied fetch() throws Illegal invocation in the browser. Call it directly.
+  assert.match(logic, /await fetch\(/);
+  assert.equal(/=\s*fetch\b/.test(logic), false);
+  const poll = functionBody(html, "pollL2");
+  assert.equal(poll.includes("web3_clientVersion"), false);
+  assert.equal(poll.includes("pollClientVersion"), false);
+  assert.equal(/clientVersions|web3_clientVersion|PIN_OP_NODE/.test(functionBody(html, "build")), false);
+  const paint = functionBody(html, "paintVersion");
+  assert.match(paint, /\.textContent\s*=/);
+  assert.match(paint, /\.setAttribute\(\s*"title"/);
+  assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(paint), false);
+  assert.match(html, /id="seq-client"/);
+  assert.match(html, /id="rep-client"/);
+  assert.match(html, /id="rep-opnode"/);
+  assert.match(html, /PIN_OP_NODE_VERSION \+ " \(pinned\)"/);
+  assert.equal(/loop\(\s*pollClientVersions/.test(html), false);
+
+  await api.pollClientVersions(1_000_000);
+  assert.deepEqual(state, before);
+  assert.equal(state.seq, seq);
+  assert.equal(state.rep, rep);
+  assert.equal(state.errors, errors);
+  assert.equal(api.clientVersions.sequencer.text, api.VERSION_UNAVAILABLE);
+  assert.equal(api.clientVersions.replica.text, api.VERSION_UNAVAILABLE);
+  assert.equal(api.clientVersions.sequencer.raw, "");
+  assert.equal(api.clientVersions.replica.raw, "");
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(Array.isArray(call.body), false);
+    assert.equal(call.body.method, "web3_clientVersion");
+    assert.deepEqual(call.body.params, []);
+    assert.ok(call.signal);
+  }
+  assert.deepEqual(calls.map((c) => c.url).sort(), ["/", "https://fortel2-sequencer-rpc.onrender.com"]);
+
+  await api.pollClientVersions(1_000_000 + api.VERSION_INTERVAL_MS - 1);
+  assert.equal(calls.length, 2);
+  await api.pollClientVersions(1_000_000 + api.VERSION_INTERVAL_MS);
+  assert.equal(calls.length, 4);
+  assert.deepEqual(state, before);
+  assert.equal(state.errors, errors);
+
+  const one = loadVersions(state, fetchImpl);
+  const beforeOne = calls.length;
+  await one.pollClientVersion("sequencer", "https://fortel2-sequencer-rpc.onrender.com", 50);
+  await one.pollClientVersion("sequencer", "https://fortel2-sequencer-rpc.onrender.com", 50 + 1000);
+  assert.equal(calls.length, beforeOne + 1);
+  await one.pollClientVersion("replica", "/", 50 + 1000);
+  assert.equal(calls.length, beforeOne + 2);
+  assert.deepEqual(state, before);
+});
+
+test("an unexpected or failed version read keeps the last good value", async () => {
+  const state = { seq: { n: 1 }, rep: { n: 2 }, errors: {} };
+  const before = structuredClone(state);
+  let mode = "good";
+  const raw = "op-reth/v2.10.0-65e80332/aarch64-macos";
+  const fetchImpl = () => {
+    if (mode === "good") {
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({ jsonrpc: "2.0", id: 1, result: raw }),
+      });
+    }
+    if (mode === "odd") {
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({ jsonrpc: "2.0", id: 1, result: "not-a-version" }),
+      });
+    }
+    if (mode === "rpc-error") {
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({ jsonrpc: "2.0", id: 1, error: { code: -32601, message: "method not allowed" } }),
+      });
+    }
+    if (mode === "http") {
+      return Promise.resolve({ ok: false, status: 429, json: async () => ({}) });
+    }
+    return Promise.reject(new Error("timeout"));
+  };
+  const api = loadVersions(state, fetchImpl);
+  await api.pollClientVersions(10_000);
+  assert.equal(api.clientVersions.sequencer.text, "op-reth v2.10.0");
+  assert.equal(api.clientVersions.replica.text, "op-reth v2.10.0");
+  assert.equal(api.clientVersions.sequencer.raw, raw);
+  for (const next of ["odd", "rpc-error", "http", "timeout"]) {
+    mode = next;
+    await api.pollClientVersions(10_000 + api.VERSION_INTERVAL_MS * (["odd", "rpc-error", "http", "timeout"].indexOf(next) + 1));
+    assert.equal(api.clientVersions.sequencer.text, "op-reth v2.10.0", next);
+    assert.equal(api.clientVersions.replica.text, "op-reth v2.10.0", next);
+    assert.equal(api.clientVersions.sequencer.raw, raw, next);
+  }
+  assert.deepEqual(state, before);
+  assert.equal(Object.keys(state.errors).length, 0);
+
+  const fresh = loadVersions(structuredClone(before), fetchImpl);
+  mode = "odd";
+  await fresh.pollClientVersions(80_000);
+  assert.equal(fresh.clientVersions.sequencer.text, fresh.VERSION_UNAVAILABLE);
+  assert.equal(fresh.clientVersions.replica.raw, "");
+});
+
 test("head follow requests at most one batch and code lookups are chunked at 100", () => {
   assert.deepEqual(api.forwardBlockBatch(100, 103, 100), [101, 102, 103]);
   const gap = api.forwardBlockBatch(100, 250, 100);

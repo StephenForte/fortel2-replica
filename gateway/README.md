@@ -24,9 +24,20 @@ updates every few seconds. The browser does all the polling:
 
 | Source | Origin | Used for |
 |---|---|---|
-| replica | this gateway, `POST /` | replica head / safe / finalized |
-| sequencer | `https://fortel2-sequencer-rpc.onrender.com` | unsafe / safe / finalized, last 15 blocks |
+| replica | this gateway, `POST /` | replica head / safe / finalized, plus the execution client version |
+| sequencer | `https://fortel2-sequencer-rpc.onrender.com` | unsafe / safe / finalized, last 15 blocks, plus the execution client version |
 | L1 | `https://ethereum-sepolia-rpc.publicnode.com` | batcher posts (60-block scan), dispute-game factory |
+
+The Sequencer and Replica cards show that execution client version from
+their own `web3_clientVersion` POST, not from the block-height batch.
+The sequencer card reads the sequencer origin; the replica card reads
+this gateway (`POST /`). The visible text is the client name and version
+(for example `op-reth v2.10.0`); the full raw string is the hover title.
+A failed, timed-out, or unrecognised read shows `–` or the last good
+value and does not change the pill, the other fields, or the errors
+panel. Each of those two endpoints is asked at most once a minute. The
+Replica card also shows the op-node version pinned in `entrypoint-reth.sh`
+(`PIN_OP_NODE_VERSION`), labelled `(pinned)`. That line is not a live read.
 
 The page never uses QuickNode, so it costs no L1 credits. Polling stops
 while the tab is hidden. `txpool_status` is not public, so the mempool
