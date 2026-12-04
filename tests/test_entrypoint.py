@@ -518,9 +518,11 @@ printf '%064d\n' 0
     def test_refuses_reth_release_candidate_with_release_commit(self):
         # v2.11.0-rc.1 is the same commit as the release. A commit-only check
         # would accept it. The whole-line version check must reject it.
-        # Older rc banners stay refused too.
         self._assert_reth_pin_refused(
             "op-reth Version: 2.11.0-rc.1\n" f"{PIN_RETH_COMMIT_LINE}\n"
+        )
+        self._assert_reth_pin_refused(
+            "op-reth Version: 2.10.0-rc.4\nCommit SHA: 65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf\n"
         )
         self._assert_reth_pin_refused(
             "op-reth Version: 2.9.0-rc.1\n" f"{PIN_RETH_COMMIT_LINE}\n"
@@ -575,8 +577,10 @@ printf '%064d\n' 0
         )
 
     def test_refuses_reth_version_with_previous_commits(self):
-        for commit in ("65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf",
-                       "2ad37990e12cc9d023008aeab2c036427157efdd"):
+        for commit in (
+            "65e803329acd2bfd6fca0b3ff2012f7c55aa1bdf",
+            "2ad37990e12cc9d023008aeab2c036427157efdd",
+        ):
             with self.subTest(commit=commit):
                 self._assert_reth_pin_refused(f"{PIN_RETH_VERSION_LINE}\nCommit SHA: {commit}\n")
 
@@ -737,7 +741,7 @@ printf '%064d\n' 0
             "op-node version v1.20.2-72fcf947-1794432498\n"
         )
 
-    def test_refuses_previous_op_node_pin(self):
+    def test_refuses_previous_v1210_op_node_pin(self):
         self._assert_op_node_pin_refused("op-node version v1.21.0-2ad37990-1795437234\n")
 
     def test_refuses_op_node_with_previous_commits(self):
@@ -746,6 +750,7 @@ printf '%064d\n' 0
                 self._assert_op_node_pin_refused(f"op-node version v1.22.0-{commit}-1795708719\n")
 
     def test_refuses_op_node_release_candidate_same_commit(self):
+        self._assert_op_node_pin_refused("op-node version v1.21.0-rc.4-2ad37990-1795437234\n")
         self._assert_op_node_pin_refused("op-node version v1.22.0-rc.2-f3c48c1d-1795708719\n")
 
     def test_refuses_op_node_version_near_misses_on_release_commit(self):

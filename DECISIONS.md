@@ -1341,7 +1341,22 @@ Independent `git ls-remote --tags` reads of the Optimism repository peeled all f
 
 **Rollback.** Revert the pin change to restore the R-0036 release indexes, then use the operator’s manual deployment procedure. Downgrade compatibility with a disk already opened by v2.11.0 is unverified. Use the existing snapshot recovery procedure if the older client cannot reopen it.
 
-**CI.** The PR’s Tests workflow builds and boot-smokes the linux/amd64 image, exercises both pin checks, and runs the Python, status-grid and bridge suites. Security scans run separately.
+**CI.** On implementation commit `b5b6ef3`, all three [Tests jobs](https://github.com/StephenForte/fortel2-replica/actions/runs/47382973640) and both [security scans](https://github.com/StephenForte/fortel2-replica/actions/runs/47382973908) passed. The image job took 1m39s (17:04:25–17:06:04 UTC), built all nine existing exact apk pins, and booted against the placeholder L1. The release layer’s installed package database reports Wolfi glibc-2.44 version 2.44-r31. Verbatim binary output and startup checks:
+
+```text
+op-reth Version: 2.11.0
+Commit SHA: f3c48c1da1119dcacdd824798737b26e3998a1e2
+Build Timestamp: 1795708719
+Build Features: unknown
+Build Profile: maxperf
+
+op-node version v1.22.0-f3c48c1d-1795708719
+
+op-reth pin ok: op-reth Version: 2.11.0 / Commit SHA: f3c48c1da1119dcacdd824798737b26e3998a1e2
+op-node pin ok: v1.22.0 commit f3c48c1d
+```
+
+The smoke exercises startup on a scratch volume. Live derivation and reuse of the Render disk require a separate deployment.
 
 **Deploy.** Not done. The operator owns the D-0152 canary decision and deployment after review.
 

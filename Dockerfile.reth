@@ -43,7 +43,8 @@ FROM reth
 #     hash, method filter, healthcheck, and L1 router
 #   tzdata — zoneinfo America/Los_Angeles for the L1 router
 #   zstd — `command -v zstd` and GNU tar's zstd program
-# The base supplies CA certificates, busybox and glibc.
+# Base packages from the release layer: ca-certificates and ca-certificates-bundle
+# 20261020-r1, busybox 1.38.0-r4, and glibc-2.44 2.44-r31.
 # apk purges the local op-reth package and removes /usr/local/bin with it.
 # The binary is copied to /opt/fortel2 first (/tmp is wiped during apk add)
 # and /usr/local/bin is recreated before it is put back on PATH.
