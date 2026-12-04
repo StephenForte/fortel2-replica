@@ -415,70 +415,83 @@ class Fortel2VersionsForwardTests(unittest.TestCase):
         spec.loader.exec_module(mod)
         return mod
 
-    def _arm(self, mod, remote: bool):
+    def _armed(self, mod, remote: bool):
+        """Set upstream mode and count urlopen calls, then put both back.
+
+        ``mod.urllib.request`` is the process-wide stdlib module. A bare
+        assignment would leak the fake into later tests (gateway ``_http``).
+        """
         import os
+        from contextlib import contextmanager
+        from unittest.mock import patch
 
-        saved = {key: os.environ.get(key) for key in self._ENV_KEYS}
-        if remote:
-            os.environ["L2_RPC_FILTER_UPSTREAM"] = "https://fortel2-write.ente.ltd"
-            os.environ["L2_RPC_FILTER_REMOTE_UPSTREAM_HOSTS"] = "fortel2-write.ente.ltd"
-            os.environ["CF_ACCESS_CLIENT_ID"] = "testid"
-            os.environ["CF_ACCESS_CLIENT_SECRET"] = "testsecret"
-        else:
-            os.environ["L2_RPC_FILTER_UPSTREAM"] = "http://127.0.0.1:8546"
-            os.environ.pop("L2_RPC_FILTER_REMOTE_UPSTREAM_HOSTS", None)
-            os.environ.pop("CF_ACCESS_CLIENT_ID", None)
-            os.environ.pop("CF_ACCESS_CLIENT_SECRET", None)
-        mod.STATE = mod.FilterState()
-        calls: list = []
+        @contextmanager
+        def _ctx():
+            saved = {key: os.environ.get(key) for key in self._ENV_KEYS}
+            try:
+                if remote:
+                    os.environ["L2_RPC_FILTER_UPSTREAM"] = "https://fortel2-write.ente.ltd"
+                    os.environ["L2_RPC_FILTER_REMOTE_UPSTREAM_HOSTS"] = (
+                        "fortel2-write.ente.ltd"
+                    )
+                    os.environ["CF_ACCESS_CLIENT_ID"] = "testid"
+                    os.environ["CF_ACCESS_CLIENT_SECRET"] = "testsecret"
+                else:
+                    os.environ["L2_RPC_FILTER_UPSTREAM"] = "http://127.0.0.1:8546"
+                    os.environ.pop("L2_RPC_FILTER_REMOTE_UPSTREAM_HOSTS", None)
+                    os.environ.pop("CF_ACCESS_CLIENT_ID", None)
+                    os.environ.pop("CF_ACCESS_CLIENT_SECRET", None)
+                mod.STATE = mod.FilterState()
+                calls: list = []
 
-        def fake_urlopen(req, timeout=60):
-            calls.append(req)
-            parsed = json.loads(req.data.decode())
-            if isinstance(parsed, list):
-                out = [
-                    {
-                        "jsonrpc": "2.0",
-                        "id": item.get("id"),
-                        "result": {"method": item.get("method")},
-                    }
-                    for item in parsed
-                ]
-            else:
-                out = {
-                    "jsonrpc": "2.0",
-                    "id": parsed.get("id"),
-                    "result": {"method": parsed.get("method")},
-                }
-            payload = json.dumps(out).encode()
+                def fake_urlopen(req, timeout=60):
+                    calls.append(req)
+                    parsed = json.loads(req.data.decode())
+                    if isinstance(parsed, list):
+                        out = [
+                            {
+                                "jsonrpc": "2.0",
+                                "id": item.get("id"),
+                                "result": {"method": item.get("method")},
+                            }
+                            for item in parsed
+                        ]
+                    else:
+                        out = {
+                            "jsonrpc": "2.0",
+                            "id": parsed.get("id"),
+                            "result": {"method": parsed.get("method")},
+                        }
+                    payload = json.dumps(out).encode()
 
-            class _Resp:
-                status = 200
-                headers = {"Content-Type": "application/json"}
+                    class _Resp:
+                        status = 200
+                        headers = {"Content-Type": "application/json"}
 
-                def read(self):
-                    return payload
+                        def read(self):
+                            return payload
 
-                def __enter__(self):
-                    return self
+                        def __enter__(self):
+                            return self
 
-                def __exit__(self, *_exc):
-                    return False
+                        def __exit__(self, *_exc):
+                            return False
 
-            return _Resp()
+                    return _Resp()
 
-        mod.urllib.request.urlopen = fake_urlopen
-        return calls, saved
+                with patch.object(mod.urllib.request, "urlopen", fake_urlopen):
+                    try:
+                        yield calls
+                    finally:
+                        mod.STATE = None
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
 
-    def _restore(self, mod, saved):
-        import os
-
-        mod.STATE = None
-        for key, value in saved.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+        return _ctx()
 
     def _post(self, mod, body):
         raw = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -496,9 +509,12 @@ class Fortel2VersionsForwardTests(unittest.TestCase):
         self.assertFalse(mod.is_method_forwarded("fortel2_versions"))
 
     def test_remote_upstream_forwards_fortel2_versions_alone_and_in_a_batch(self):
+        import urllib.request
+
         mod = self._load()
-        calls, saved = self._arm(mod, remote=True)
-        try:
+        original_urlopen = urllib.request.urlopen
+        with self._armed(mod, remote=True) as calls:
+            self.assertIsNot(urllib.request.urlopen, original_urlopen)
             self.assertTrue(mod.STATE.remote)
             status, parsed = self._post(
                 mod,
@@ -547,13 +563,11 @@ class Fortel2VersionsForwardTests(unittest.TestCase):
                 ["fortel2_versions", "eth_blockNumber"],
                 [item["result"]["method"] for item in parsed],
             )
-        finally:
-            self._restore(mod, saved)
+        self.assertIs(urllib.request.urlopen, original_urlopen)
 
     def test_loopback_upstream_rejects_fortel2_versions(self):
         mod = self._load()
-        calls, saved = self._arm(mod, remote=False)
-        try:
+        with self._armed(mod, remote=False) as calls:
             self.assertFalse(mod.STATE.remote)
             status, parsed = self._post(
                 mod,
@@ -602,8 +616,6 @@ class Fortel2VersionsForwardTests(unittest.TestCase):
                 "method not allowed: fortel2_versions",
                 parsed[1]["error"]["message"],
             )
-        finally:
-            self._restore(mod, saved)
 
     def test_version_variants_and_send_raw_rejected_on_both_doors(self):
         methods = (
@@ -614,8 +626,7 @@ class Fortel2VersionsForwardTests(unittest.TestCase):
         )
         for remote in (False, True):
             mod = self._load()
-            calls, saved = self._arm(mod, remote=remote)
-            try:
+            with self._armed(mod, remote=remote) as calls:
                 for method in methods:
                     calls.clear()
                     status, parsed = self._post(
@@ -641,8 +652,6 @@ class Fortel2VersionsForwardTests(unittest.TestCase):
                     )
                     self.assertNotIn(method, mod.SEQUENCER_HOST_VERSION_METHODS)
                     self.assertNotIn(method, mod.ALLOWED_METHODS)
-            finally:
-                self._restore(mod, saved)
 
 
 if __name__ == "__main__":
