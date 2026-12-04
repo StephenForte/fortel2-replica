@@ -1360,4 +1360,24 @@ The smoke exercises startup on a scratch volume. Live derivation and reuse of th
 
 **Deploy.** Not done. The operator owns the D-0152 canary decision and deployment after review.
 
+**Deployed 2026-12-04 (update to the paragraph above).** PR #106 merged at `e0330ff5` (09:17:33 PT). The Mac sequencer moved to the same versions at 08:47 PT (ForteL2 D-0180). The operator waived the D-0152 canary for this bump, as for R-0033, R-0034 and R-0036, and ran Manual Deploy on `fortel2-replica-reth`: deploy `dep-dc9fbsvavr4c73b4gvlg`, trigger `manual`, started 09:18:43 PT, live 09:19:50 PT (Render API). Auto-deploy is off on that service. Same `/data` disk, no env change, no Blueprint apply. The gateway `fortel2-replica-rpc` auto-deployed the merge commit (`dep-dc9fbc0ae00c739fta9g`, trigger `new_commit`, live 09:17:57 PT), so `/status` showed the new pinned op-node about two minutes before the replica ran it.
+
+Boot log, read through the Render API (app logs of `fortel2-replica-reth`, from 09:17 PT):
+
+```text
+op-reth pin ok: op-reth Version: 2.11.0 / Commit SHA: f3c48c1da1119dcacdd824798737b26e3998a1e2
+snapshot: datadir already has db/; skipping restore (set RETH_SNAPSHOT_FORCE=1 to replace)
+op-node pin ok: v1.22.0 commit f3c48c1d
+```
+
+Planner checks from the Mac, through the public read `fortel2-replica-rpc`:
+
+- 09:20:52 PT: `web3_clientVersion` = `op-reth/v2.11.0-f3c48c1d/x86_64-linux`. Before the deploy it was `op-reth/v2.10.0-65e80332/x86_64-linux`.
+- Block hash and state root match the sequencer (`op-reth/v2.11.0-f3c48c1d/aarch64-macos`) at 811872 (`0x5af991c9…`), 4484780 (the Mac swap point), 4484801, 4485351 and 4485550.
+- The head advanced twice after the deploy: 4485551 (age 463 s at 09:20:52) → 4485731 at 09:22:07 → 4485911 at 09:26:09 with head age 59 s. 4485911 equalled the sequencer's safe head at that moment; hash and state root match at 4485910 and 4485911. The replica follows the safe head, which moves about every six minutes with the batcher, so a head age of several minutes between batches is normal.
+- `eth_sendRawTransaction` through the public read returns `-32601 method not allowed`. `eth_chainId` is `0x354` on both `fortel2-replica-rpc` and `fortel2-sequencer-rpc`.
+- `/status` returns 200 and serves `PIN_OP_NODE_VERSION = "v1.22.0"`. The page was not opened in a browser.
+
+Not verified: a downgrade to v2.10.0 on this disk, and memory use on the Standard plan after the bump.
+
 Next free R-id is **R-0038**.
