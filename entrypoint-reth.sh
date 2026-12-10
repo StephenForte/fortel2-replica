@@ -70,7 +70,7 @@ RETH_SNAPSHOT_FORCE="${RETH_SNAPSHOT_FORCE:-}"
 # op-reth pin lines live in scripts/op-reth-pin-check.py. The image copies
 # that file to /op-reth-pin-check.py. A repo checkout uses the sibling
 # scripts/ file (the unit tests). There is no heredoc fallback.
-# R-0037. Both release tags peel to the same commit. ldflags in the pinned op-node binary:
+# R-0037 op-node pin. R-0038 advances only op-reth. ldflags in the pinned op-node binary:
 #   -X main.GitCommit=f3c48c1da1119dcacdd824798737b26e3998a1e2
 #   -X main.GitDate=1795708719
 #   -X .../op-node/version.Version=v1.22.0

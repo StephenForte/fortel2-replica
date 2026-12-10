@@ -24,10 +24,10 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-# R-0037. Both clients share this commit. Match the full op-reth banner
-# and full SHA to distinguish the release from v2.11.0-rc.1.
-VERSION_LINE = "op-reth Version: 2.11.0"
-COMMIT_LINE = "Commit SHA: f3c48c1da1119dcacdd824798737b26e3998a1e2"
+# R-0038. op-node remains at f3c48c1d. Match the full op-reth banner
+# and full SHA to distinguish the release from v2.12.0-rc.1.
+VERSION_LINE = "op-reth Version: 2.12.0"
+COMMIT_LINE = "Commit SHA: 1f6ece6047a088756618670394508505591cfcc6"
 
 # Flags entrypoint-reth.sh passes to op-reth. init and node help are combined.
 ENTRYPOINT_FLAGS = (
