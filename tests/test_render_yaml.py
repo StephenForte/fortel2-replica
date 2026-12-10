@@ -155,7 +155,7 @@ class RenderYamlTests(unittest.TestCase):
     def test_reth_dockerfile_pins_by_digest(self):
         docker = (ROOT / "Dockerfile.reth").read_text(encoding="utf-8")
         self.assertIn(
-            "op-reth:v2.11.0@sha256:f0c8d8932848b4ea5f970c77989c26e4753cbba714479cad018b1b711350db0c",
+            "op-reth:v2.12.0@sha256:3e192984391b0d8226c567c37621c820baf5d0a78420b34c37b4db5ec9841ce9",
             docker,
         )
         self.assertNotIn(
@@ -224,7 +224,7 @@ class RenderYamlTests(unittest.TestCase):
         compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
         self.assertIn("dockerfile: Dockerfile.reth", compose)
         self.assertIn(
-            "op-reth:v2.11.0@sha256:f0c8d8932848b4ea5f970c77989c26e4753cbba714479cad018b1b711350db0c",
+            "op-reth:v2.12.0@sha256:3e192984391b0d8226c567c37621c820baf5d0a78420b34c37b4db5ec9841ce9",
             compose,
         )
         self.assertNotIn(
@@ -247,6 +247,8 @@ class RenderYamlTests(unittest.TestCase):
         self.assertNotIn("6a19f905d87a363eae26a7a79f7e08f95036f20589d239a2aeccd104530e7692", compose)
         self.assertNotIn("0bf70098c274127ecdf8bfb95851d646deb12622ab8319379b630434dcc61d6c", compose)
         for text in (docker, compose):
+            self.assertNotIn("op-reth:v2.11.0", text)
+            self.assertNotIn("f0c8d8932848b4ea5f970c77989c26e4753cbba714479cad018b1b711350db0c", text)
             self.assertNotIn("op-reth:v2.10.0", text)
             self.assertNotIn("op-node:v1.21.0", text)
             self.assertNotIn("885007dce21382f44269734c7b02f065c8cbc12c7b18c3aeb35e1e93cc045997", text)
@@ -281,9 +283,9 @@ class RenderYamlTests(unittest.TestCase):
         )
         self.assertEqual("us-docker.pkg.dev", registry)
         self.assertEqual("oplabs-tools-artifacts/images/op-reth", repository)
-        self.assertEqual("v2.11.0", tag)
+        self.assertEqual("v2.12.0", tag)
         self.assertEqual(
-            "f0c8d8932848b4ea5f970c77989c26e4753cbba714479cad018b1b711350db0c",
+            "3e192984391b0d8226c567c37621c820baf5d0a78420b34c37b4db5ec9841ce9",
             digest,
         )
         ci = (ROOT / ".github/workflows/tests.yml").read_text(encoding="utf-8")

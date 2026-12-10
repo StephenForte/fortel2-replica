@@ -1381,3 +1381,31 @@ Planner checks from the Mac, through the public read `fortel2-replica-rpc`:
 Not verified: a downgrade to v2.10.0 on this disk, and memory use on the Standard plan after the bump.
 
 Next free R-id is **R-0038**.
+
+## R-0038 — replica op-reth v2.12.0 (op-node unchanged)
+
+*2026-12-10 · supersedes the op-reth pin in R-0037.*
+
+The sequencer switched to op-reth v2.12.0 at 07:06 Pacific (ForteL2 D-0181). Both replica image consumers pin the release index below. The op-node v1.22.0 pin remains at `f3c48c1da1119dcacdd824798737b26e3998a1e2`.
+
+**Registry measurements.** Anonymous OCI GETs returned index bodies whose SHA-256 matched Docker-Content-Digest. The linux/amd64 manifest, config and release layer body hashes matched their descriptors. Both indexes carry revision `1f6ece6047a088756618670394508505591cfcc6`. Git independently peeled the annotated tag objects below to that commit.
+
+| op-reth tag | Index SHA-256 | linux/amd64 manifest SHA-256 | linux/amd64 config SHA-256 | Git tag object |
+| --- | --- | --- | --- | --- |
+| v2.12.0 | 3e192984391b0d8226c567c37621c820baf5d0a78420b34c37b4db5ec9841ce9 | bf3e702c169ae0f1f011c68b26da7bceaa400fe3dacdada4328f5cdd31194f59 | aee82c8247ecbbcfc6eab6deeb1a8c3b88a427a565b6fb00de668746ec57ebfb | 4f5cb465c96e00394efb3390d77abf63be138bf1 |
+| v2.12.0-rc.1 | 1159bc11043ad530113109bfc7a4417affd60ccfd62f8f07dd2c1a08b3cf1bbf | 78b6403eb4d3fac963dc4ab2f4c5f7996c400608670f19aa42b871b65b8bcc19 | 290af53eb3a5ad0d7c11f9bbfb2e58eccba7df48e997b82379134780ec8e4702 | d1e717447814ee0f29c9fe4af0d29a06c5bfc6fb |
+
+**Runtime.** Both releases use Wolfi. Compared with v2.11.0, the config retains user 0, entrypoint `/usr/local/bin/op-reth`, absent Cmd, and the PATH and SSL_CERT_FILE values recorded in Dockerfile.reth. The release layer's apk database shows the following package changes. Package names and all other package versions match.
+
+| Base packages | v2.11.0 | v2.12.0 |
+| --- | --- | --- |
+| ca-certificates, ca-certificates-bundle | 20261020-r1 | 20261118-r0 |
+| glibc-2.44, glibc-2.44-locale-posix, ld-linux-2.44, libcrypt1-2.44 | 2.44-r31 | 2.44-r32 |
+| openssl-4.0, openssl-4.0-libcrypto, openssl-4.0-libssl | 4.0.3-r8 | 4.0.4-r1 |
+| openssl-provider-legacy-allowed | 4.1.0-r1 | 4.1.1-r0 |
+
+**Release review.** On chains scheduling Lagoon, a node without an interop filter rejects interop transactions from its pool. Case-insensitive inspection of chain 852's genesis and rollup JSON found zero Lagoon, interop or Karst entries. The verifier keeps its existing flags, including the 60M RPC gas cap. The release also changes interop pool validation, shortens sequencer-forwarding transport errors and fixes peer bans for empty responses during sync. [Upstream release](https://github.com/ethereum-optimism/optimism/releases/tag/op-reth/v2.12.0)
+
+**Deployment.** The operator owns the D-0152 canary or waiver and deployment after review. Scratch-volume CI covers startup. Live derivation, reuse of the Render disk and downgrade compatibility require separate evidence.
+
+Next free R-id is **R-0039**.
