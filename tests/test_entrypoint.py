@@ -547,7 +547,7 @@ printf '%064d\n' 0
         text = (
             "op-reth Version: 2.12.0\n"
             "Commit SHA: 1f6ece6047a088756618670394508505591cfcc6\n"
-            "Build Timestamp: 1796824573\n"
+            "Build Timestamp: 1796678324\n"
             "Build Features: unknown\n"
             "Build Profile: maxperf\n"
         )

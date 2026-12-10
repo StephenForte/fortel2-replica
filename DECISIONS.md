@@ -1406,6 +1406,19 @@ The sequencer switched to op-reth v2.12.0 at 07:06 Pacific (ForteL2 D-0181). Bot
 
 **Release review.** On chains scheduling Lagoon, a node without an interop filter rejects interop transactions from its pool. Case-insensitive inspection of chain 852's genesis and rollup JSON found zero Lagoon, interop or Karst entries. The verifier keeps its existing flags, including the 60M RPC gas cap. The release also changes interop pool validation, shortens sequencer-forwarding transport errors and fixes peer bans for empty responses during sync. [Upstream release](https://github.com/ethereum-optimism/optimism/releases/tag/op-reth/v2.12.0)
 
+**Image gate.** The linux/amd64 build and scratch-volume boot passed on `e3113d3`. The job printed the following version block and startup lines. [Build op-reth image and boot-smoke](https://github.com/StephenForte/fortel2-replica/actions/runs/48579399398/job/149268670200)
+
+```text
+op-reth Version: 2.12.0
+Commit SHA: 1f6ece6047a088756618670394508505591cfcc6
+Build Timestamp: 1796678324
+Build Features: unknown
+Build Profile: maxperf
+
+op-reth pin ok: op-reth Version: 2.12.0 / Commit SHA: 1f6ece6047a088756618670394508505591cfcc6
+op-node pin ok: v1.22.0 commit f3c48c1d
+```
+
 **Deployment.** The operator owns the D-0152 canary or waiver and deployment after review. Scratch-volume CI covers startup. Live derivation, reuse of the Render disk and downgrade compatibility require separate evidence.
 
 Next free R-id is **R-0039**.
