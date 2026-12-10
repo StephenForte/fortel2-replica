@@ -1421,4 +1421,12 @@ op-node pin ok: v1.22.0 commit f3c48c1d
 
 **Deployment.** The operator owns the D-0152 canary or waiver and deployment after review. Scratch-volume CI covers startup. Live derivation, reuse of the Render disk and downgrade compatibility require separate evidence.
 
+**Deployment (2026-12-10).** PR #108 merged at `8a327c6b`. The operator ran Manual Deploy without a canary service. Render API: deploy `dep-dcdd76rm8hqs73a33sj0`, trigger `manual`, live 08:31:26 PT. The boot log shows `op-reth pin ok: op-reth Version: 2.12.0 / Commit SHA: 1f6ece6047a088756618670394508505591cfcc6`, `snapshot: datadir already has db/; skipping restore`, and `op-node pin ok: v1.22.0 commit f3c48c1d`. It has no `Interop is scheduled` line. Planner checks through the public read:
+
+- 08:34:12 PT: `web3_clientVersion` = `op-reth/v2.12.0-1f6ece60/x86_64-linux`.
+- Block hash and state root match the ForteL2 sequencer at 811872, 4741003, 4743293, 4743492, 4743493, 4743600 and 4743673.
+- The head equalled the sequencer's safe head (4743493, age 179 s at 08:34:12) and advanced to 4743673 with the next batch (age 38 s at about 08:38 PT).
+
+The existing disk was reused; live derivation continues on it. Not verified: a downgrade to v2.11.0 on this disk. ForteL2 record: D-0181 update.
+
 Next free R-id is **R-0039**.
