@@ -1430,3 +1430,17 @@ op-node pin ok: v1.22.0 commit f3c48c1d
 The existing disk was reused; live derivation continues on it. Not verified: a downgrade to v2.11.0 on this disk. ForteL2 record: D-0181 update.
 
 Next free R-id is **R-0039**.
+
+## R-0039 — Public RPC filter caps upstream replies and drops log/block filters
+
+*2026-12-25*
+
+`rpc-method-filter.py` is the public replica door and the sequencer-read door. Two unauthenticated request shapes could exhaust memory on those processes.
+
+**Upstream replies.** Inbound bodies stay capped at `MAX_BODY_BYTES` (1 MiB). `_forward` now streams the upstream body with an 8 MiB `MAX_RESPONSE_BYTES` budget, including the `HTTPError` path. A declared `Content-Length` over that budget is rejected without reading. An oversize reply is HTTP 502 with JSON-RPC `-32000`; the filter does not return a truncated body as success. Mixed-batch assembly uses the same budget. 8 MiB is larger than the request cap because a small request (`eth_getLogs`, a full block, a batch) can produce a larger reply, and live chain-852 blocks are only a few kilobytes.
+
+**Filter methods.** `eth_newFilter`, `eth_newBlockFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, and `eth_uninstallFilter` leave the public allowlist. They stay in the T5-D1 source set and are subtracted the same way as `eth_sendRawTransaction`. Clients that need logs use `eth_getLogs`. JSON-RPC notifications (no `id`) are never forwarded, including allowlisted methods, so a caller cannot create EL work without a correlated response.
+
+This is an allowlist and buffering change in the vendored filter. It is not a rate limiter (R-0003). R-0007 still holds: `eth_getLogs`, `eth_call`, and `eth_getProof` stay unweighted, and a batch still counts as one HTTP request. ForteL2 `scripts/rpc-method-filter.py` needs the same security fix.
+
+Next free R-id is **R-0040**.

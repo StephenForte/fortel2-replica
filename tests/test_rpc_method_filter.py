@@ -13,15 +13,16 @@ FILTER = ROOT / "rpc-method-filter.py"
 
 class RpcMethodFilterTests(unittest.TestCase):
     def test_allowlist_is_byte_identical_to_task7_pin(self):
-        """Public read allowlist must not change in the op-reth image swap."""
+        """Public read allowlist is the Task 7 pin minus write and filter methods."""
         import importlib.util
 
         spec = importlib.util.spec_from_file_location("rpc_method_filter", FILTER)
         mod = importlib.util.module_from_spec(spec)
         assert spec.loader is not None
         spec.loader.exec_module(mod)
-        # Frozen 2026-09-08 (Task 7 Phase A). Update only with an explicit
-        # allowlist decision — not as a side effect of the EL swap.
+        # Frozen 2026-09-08 (Task 7 Phase A), then filter methods dropped so
+        # unauthenticated batches cannot allocate EL filter state. Clients
+        # use eth_getLogs. Update only with an explicit allowlist decision.
         self.assertEqual(
             frozenset(
                 {
@@ -40,8 +41,6 @@ class RpcMethodFilterTests(unittest.TestCase):
                     "eth_getBlockTransactionCountByHash",
                     "eth_getBlockTransactionCountByNumber",
                     "eth_getCode",
-                    "eth_getFilterChanges",
-                    "eth_getFilterLogs",
                     "eth_getLogs",
                     "eth_getProof",
                     "eth_getRawTransactionByBlockHashAndIndex",
@@ -58,11 +57,8 @@ class RpcMethodFilterTests(unittest.TestCase):
                     "eth_getUncleCountByBlockHash",
                     "eth_getUncleCountByBlockNumber",
                     "eth_maxPriorityFeePerGas",
-                    "eth_newBlockFilter",
-                    "eth_newFilter",
                     "eth_protocolVersion",
                     "eth_syncing",
-                    "eth_uninstallFilter",
                     "net_listening",
                     "net_peerCount",
                     "net_version",
@@ -75,6 +71,15 @@ class RpcMethodFilterTests(unittest.TestCase):
         self.assertNotIn("eth_sendRawTransaction", mod.ALLOWED_METHODS)
         self.assertNotIn("admin_nodeInfo", mod.ALLOWED_METHODS)
         self.assertNotIn("debug_traceTransaction", mod.ALLOWED_METHODS)
+        for method in (
+            "eth_newFilter",
+            "eth_newBlockFilter",
+            "eth_getFilterChanges",
+            "eth_getFilterLogs",
+            "eth_uninstallFilter",
+        ):
+            self.assertNotIn(method, mod.ALLOWED_METHODS)
+            self.assertIn(method, mod._T5_D1_ALLOWED_METHODS)
 
     def test_self_test_ok(self):
         result = subprocess.run(
@@ -97,7 +102,8 @@ class RpcMethodFilterTests(unittest.TestCase):
         self.assertIn("eth_sendRawTransaction", mod._T5_D1_ALLOWED_METHODS)
         self.assertNotIn("eth_sendRawTransaction", mod.ALLOWED_METHODS)
         self.assertFalse(mod.is_method_allowed("eth_sendRawTransaction"))
-        self.assertTrue(mod.is_method_allowed("eth_newFilter"))
+        self.assertFalse(mod.is_method_allowed("eth_newFilter"))
+        self.assertTrue(mod.is_method_allowed("eth_getLogs"))
         self.assertFalse(mod.is_method_allowed("eth_newPendingTransactionFilter"))
 
     def test_mixed_batch_isolates_disallowed(self):
@@ -468,8 +474,18 @@ class Fortel2VersionsForwardTests(unittest.TestCase):
                         status = 200
                         headers = {"Content-Type": "application/json"}
 
-                        def read(self):
-                            return payload
+                        def __init__(self):
+                            self._buf = payload
+                            self._off = 0
+
+                        def read(self, n=-1):
+                            if n is None or n < 0:
+                                data = self._buf[self._off :]
+                                self._off = len(self._buf)
+                                return data
+                            data = self._buf[self._off : self._off + n]
+                            self._off += len(data)
+                            return data
 
                         def __enter__(self):
                             return self
@@ -652,6 +668,274 @@ class Fortel2VersionsForwardTests(unittest.TestCase):
                     )
                     self.assertNotIn(method, mod.SEQUENCER_HOST_VERSION_METHODS)
                     self.assertNotIn(method, mod.ALLOWED_METHODS)
+
+
+class UpstreamResponseCapTests(unittest.TestCase):
+    """Unbounded upstream reads must not buffer a multi-megabyte body."""
+
+    def _load(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "rpc_method_filter_cap", FILTER
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _serve(self, handler_cls):
+        import threading
+        from http.server import ThreadingHTTPServer
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
+
+    def test_read_upstream_bounded_stops_after_budget(self):
+        import io
+
+        mod = self._load()
+        oversize = b"x" * (mod.MAX_RESPONSE_BYTES + 50)
+        buf = io.BytesIO(oversize)
+        with self.assertRaises(mod.UpstreamBodyTooLarge):
+            mod.read_upstream_bounded(buf, mod.MAX_RESPONSE_BYTES)
+        # Must not drain the remainder after the budget is exceeded.
+        self.assertLessEqual(buf.tell(), mod.MAX_RESPONSE_BYTES + mod.UPSTREAM_READ_CHUNK)
+
+    def test_declared_content_length_over_cap_does_not_read_body(self):
+        mod = self._load()
+
+        class _Resp:
+            headers = {"Content-Length": str(mod.MAX_RESPONSE_BYTES + 1)}
+
+            def read(self, _n=-1):
+                raise AssertionError("oversize Content-Length must not read the body")
+
+        with self.assertRaises(mod.UpstreamBodyTooLarge):
+            mod.read_upstream_bounded(_Resp(), mod.MAX_RESPONSE_BYTES)
+
+    def test_oversize_upstream_success_is_not_returned_as_jsonrpc_success(self):
+        import os
+        from http.server import BaseHTTPRequestHandler
+
+        mod = self._load()
+        huge = b'{"jsonrpc":"2.0","id":1,"result":"' + (
+            b"a" * (mod.MAX_RESPONSE_BYTES + 8)
+        ) + b'"}'
+
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(n)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(huge)))
+                self.end_headers()
+                try:
+                    self.wfile.write(huge)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
+        up = self._serve(Upstream)
+        saved = os.environ.get("L2_RPC_FILTER_UPSTREAM")
+        try:
+            os.environ["L2_RPC_FILTER_UPSTREAM"] = (
+                f"http://127.0.0.1:{up.server_address[1]}"
+            )
+            mod.STATE = mod.FilterState()
+            status, payload, _ctype = mod.handle_jsonrpc_body(
+                b'{"jsonrpc":"2.0","id":11,"method":"eth_blockNumber","params":[]}',
+                "application/json",
+            )
+            self.assertEqual(502, status)
+            parsed = json.loads(payload)
+            self.assertEqual(11, parsed["id"])
+            self.assertEqual(mod.JSONRPC_SERVER_ERROR, parsed["error"]["code"])
+            self.assertIn("exceeds max", parsed["error"]["message"])
+            self.assertNotIn(b'"result"', payload)
+            self.assertLess(len(payload), 1024)
+        finally:
+            up.shutdown()
+            up.server_close()
+            mod.STATE = None
+            if saved is None:
+                os.environ.pop("L2_RPC_FILTER_UPSTREAM", None)
+            else:
+                os.environ["L2_RPC_FILTER_UPSTREAM"] = saved
+
+    def test_oversize_chunked_upstream_without_content_length_is_capped(self):
+        import os
+        from http.server import BaseHTTPRequestHandler
+
+        mod = self._load()
+        huge = b"z" * (mod.MAX_RESPONSE_BYTES + 64)
+
+        class Upstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(n)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                # One large chunk so the filter must stop mid-stream.
+                try:
+                    self.wfile.write(
+                        f"{len(huge):x}\r\n".encode() + huge + b"\r\n0\r\n\r\n"
+                    )
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
+        up = self._serve(Upstream)
+        saved = os.environ.get("L2_RPC_FILTER_UPSTREAM")
+        try:
+            os.environ["L2_RPC_FILTER_UPSTREAM"] = (
+                f"http://127.0.0.1:{up.server_address[1]}"
+            )
+            mod.STATE = mod.FilterState()
+            status, payload, _ctype = mod.handle_jsonrpc_body(
+                b'{"jsonrpc":"2.0","id":13,"method":"eth_getLogs","params":[{}]}',
+                "application/json",
+            )
+            self.assertEqual(502, status)
+            parsed = json.loads(payload)
+            self.assertEqual(13, parsed["id"])
+            self.assertIn("exceeds max", parsed["error"]["message"])
+            self.assertLess(len(payload), 1024)
+        finally:
+            up.shutdown()
+            up.server_close()
+            mod.STATE = None
+            if saved is None:
+                os.environ.pop("L2_RPC_FILTER_UPSTREAM", None)
+            else:
+                os.environ["L2_RPC_FILTER_UPSTREAM"] = saved
+
+    def test_oversize_upstream_http_error_is_not_returned_as_success(self):
+        import os
+        from http.server import BaseHTTPRequestHandler
+
+        mod = self._load()
+        huge = b"e" * (mod.MAX_RESPONSE_BYTES + 32)
+
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(n)
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(huge)))
+                self.end_headers()
+                try:
+                    self.wfile.write(huge)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
+        up = self._serve(Upstream)
+        saved = os.environ.get("L2_RPC_FILTER_UPSTREAM")
+        try:
+            os.environ["L2_RPC_FILTER_UPSTREAM"] = (
+                f"http://127.0.0.1:{up.server_address[1]}"
+            )
+            mod.STATE = mod.FilterState()
+            status, payload, _ctype = mod.handle_jsonrpc_body(
+                b'{"jsonrpc":"2.0","id":12,"method":"eth_chainId","params":[]}',
+                "application/json",
+            )
+            self.assertEqual(502, status)
+            parsed = json.loads(payload)
+            self.assertEqual(12, parsed["id"])
+            self.assertEqual(mod.JSONRPC_SERVER_ERROR, parsed["error"]["code"])
+            self.assertNotEqual(huge[:32], payload[:32])
+        finally:
+            up.shutdown()
+            up.server_close()
+            mod.STATE = None
+            if saved is None:
+                os.environ.pop("L2_RPC_FILTER_UPSTREAM", None)
+            else:
+                os.environ["L2_RPC_FILTER_UPSTREAM"] = saved
+
+    def test_filter_batch_and_allowed_notification_never_reach_upstream(self):
+        import os
+        from http.server import BaseHTTPRequestHandler
+
+        mod = self._load()
+        seen: list = []
+
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(n)
+                seen.append(json.loads(body.decode()))
+                payload = b'{"jsonrpc":"2.0","id":1,"result":"0x1"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        up = self._serve(Upstream)
+        saved = os.environ.get("L2_RPC_FILTER_UPSTREAM")
+        try:
+            os.environ["L2_RPC_FILTER_UPSTREAM"] = (
+                f"http://127.0.0.1:{up.server_address[1]}"
+            )
+            mod.STATE = mod.FilterState()
+            batch = [
+                {
+                    "jsonrpc": "2.0",
+                    "id": i,
+                    "method": "eth_newFilter",
+                    "params": [{"fromBlock": "0x0", "toBlock": "latest"}],
+                }
+                for i in range(8)
+            ]
+            status, payload, _ctype = mod.handle_jsonrpc_body(
+                json.dumps(batch).encode(),
+                "application/json",
+            )
+            self.assertEqual(200, status)
+            parsed = json.loads(payload)
+            self.assertEqual(8, len(parsed))
+            self.assertTrue(
+                all(
+                    item["error"]["code"] == mod.JSONRPC_METHOD_NOT_FOUND
+                    for item in parsed
+                )
+            )
+            self.assertEqual([], seen)
+
+            status, payload, _ctype = mod.handle_jsonrpc_body(
+                b'{"jsonrpc":"2.0","method":"eth_getLogs","params":[{}]}',
+                "application/json",
+            )
+            self.assertEqual(200, status)
+            self.assertEqual(b"", payload)
+            self.assertEqual([], seen)
+        finally:
+            up.shutdown()
+            up.server_close()
+            mod.STATE = None
+            if saved is None:
+                os.environ.pop("L2_RPC_FILTER_UPSTREAM", None)
+            else:
+                os.environ["L2_RPC_FILTER_UPSTREAM"] = saved
 
 
 if __name__ == "__main__":
