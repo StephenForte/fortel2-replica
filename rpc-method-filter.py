@@ -8,13 +8,17 @@ Includes round-1 chunked-body fix: yes
 
 MR-2 adaptations in this repo (keep in sync when pulling fixes from ForteL2):
   - ALLOWED_METHODS derived from T5-D1 then minus eth_sendRawTransaction (read-only)
+    and the eth_newFilter / eth_newBlockFilter family (in-memory EL state)
   - Listen host may be 0.0.0.0 (Render publishes this process; geth stays loopback)
   - Upstream is loopback-only unless L2_RPC_FILTER_REMOTE_UPSTREAM_HOSTS allowlists
     an https host (sequencer-read gateway → fortel2-write.ente.ltd + Access headers)
   - CORS (OPTIONS + ACAO) for browser clients hitting the public Render URL
-  - JSON-RPC notifications (no "id") never get a Response object, including rejects
+  - JSON-RPC notifications (no "id") never get a Response object and are never
+    forwarded, including allowlisted methods
   - HTTP/1.1 keep-alive: unread/oversize bodies close the connection (no smuggle)
   - Chunk-size lines, trailers, and trailer count share MAX_BODY_BYTES / line caps
+  - Upstream response bodies are read with a MAX_RESPONSE_BYTES budget; oversize
+    replies are aborted and never returned as a truncated JSON-RPC success
   - fortel2_versions lives in SEQUENCER_HOST_VERSION_METHODS, not ALLOWED_METHODS,
     and is forwarded only when the upstream is remote (sequencer-read). A
     loopback upstream (the replica) rejects it with -32601
@@ -105,6 +109,7 @@ _T5_D1_ALLOWED_METHODS: frozenset[str] = frozenset(
         "eth_syncing",
         # eth — log/block filters (operator decision 2026-08-12).
         # Deliberately omitted: eth_newPendingTransactionFilter (mempool surface).
+        # Public read drops this family: filters allocate in-memory EL state.
         "eth_newFilter",
         "eth_newBlockFilter",
         "eth_getFilterChanges",
@@ -113,9 +118,20 @@ _T5_D1_ALLOWED_METHODS: frozenset[str] = frozenset(
     }
 )
 
-# MR-2: public replica is read-only — drop the write method; keep everything else.
-ALLOWED_METHODS: frozenset[str] = _T5_D1_ALLOWED_METHODS - frozenset(
-    {"eth_sendRawTransaction"}
+# Public read drops the write method and the filter family. Clients that
+# need logs can use eth_getLogs, which does not allocate EL filter state.
+_PUBLIC_READ_DROPPED_METHODS: frozenset[str] = frozenset(
+    {
+        "eth_sendRawTransaction",
+        "eth_newFilter",
+        "eth_newBlockFilter",
+        "eth_getFilterChanges",
+        "eth_getFilterLogs",
+        "eth_uninstallFilter",
+    }
+)
+ALLOWED_METHODS: frozenset[str] = (
+    _T5_D1_ALLOWED_METHODS - _PUBLIC_READ_DROPPED_METHODS
 )
 
 # VER-2: sequencer-host component versions. Not part of the public read
@@ -133,10 +149,19 @@ JSONRPC_SERVER_ERROR = -32000
 MAX_BODY_BYTES = 1_048_576  # 1 MiB
 MAX_LINE_BYTES = 8192  # chunk-size lines and trailer lines
 MAX_TRAILER_LINES = 64
+# Upstream replies can exceed the request cap (full blocks, eth_getLogs, batches)
+# but must stay finite: this process shares a 2 GiB cgroup with op-reth/op-node
+# on the replica, and is the whole Web Service on sequencer-read.
+MAX_RESPONSE_BYTES = 8 * MAX_BODY_BYTES  # 8 MiB
+UPSTREAM_READ_CHUNK = 65_536
 
 # Sentinel from filter_single: request must not reach upstream and must not
 # produce a JSON-RPC Response (notification with absent "id").
 OMIT_RESPONSE: object = object()
+
+
+class UpstreamBodyTooLarge(ValueError):
+    """Upstream JSON-RPC body exceeded MAX_RESPONSE_BYTES."""
 
 # Match op-geth --http.corsdomain=* so browser SOS / explorer clients work.
 CORS_ALLOW_ORIGIN = "*"
@@ -199,16 +224,17 @@ def filter_single(obj: Any) -> Any:
     if not isinstance(obj, dict):
         return reject_response(None, "invalid request", JSONRPC_INVALID_REQUEST)
     notif = is_jsonrpc_notification(obj)
+    # Notifications never produce a Response and must not reach upstream:
+    # an allowlisted notification (eth_getLogs, eth_call, …) would otherwise
+    # create EL work with no correlated reply.
+    if notif:
+        return OMIT_RESPONSE
     # id:null is a valid request id and must get a response; only absent id is a notification.
-    req_id = obj["id"] if not notif else None
+    req_id = obj["id"]
     method = obj.get("method", None)
     if not isinstance(method, str):
-        if notif:
-            return OMIT_RESPONSE
         return reject_response(req_id, "invalid request: method must be a string", JSONRPC_INVALID_REQUEST)
     if not is_method_forwarded(method):
-        if notif:
-            return OMIT_RESPONSE
         return reject_response(req_id, f"method not allowed: {method}", JSONRPC_METHOD_NOT_FOUND)
     return None
 
@@ -425,6 +451,67 @@ class FilterState:
             )
 
 
+def _declared_content_length(headers: Any) -> Optional[int]:
+    if headers is None:
+        return None
+    raw = headers.get("Content-Length")
+    if raw is None or raw == "":
+        return None
+    try:
+        length = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if length < 0:
+        return None
+    return length
+
+
+def read_upstream_bounded(resp: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
+    """Read an upstream body with a hard byte budget.
+
+    Streams in chunks instead of resp.read() so a huge reply cannot be
+    slurped in one allocation. Stops at max_bytes+1 and raises rather than
+    returning a truncated JSON-RPC payload. The caller closes the response
+    without draining the remainder.
+    """
+    declared = _declared_content_length(getattr(resp, "headers", None))
+    if declared is not None and declared > max_bytes:
+        raise UpstreamBodyTooLarge(
+            f"upstream response exceeds max {max_bytes} bytes"
+        )
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        want = min(UPSTREAM_READ_CHUNK, max_bytes + 1 - total)
+        chunk = resp.read(want)
+        if not chunk:
+            break
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8")
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise UpstreamBodyTooLarge(
+                f"upstream response exceeds max {max_bytes} bytes"
+            )
+    return b"".join(chunks)
+
+
+def _request_id(item: Any) -> Any:
+    if isinstance(item, dict) and "id" in item:
+        return item.get("id")
+    return None
+
+
+def _upstream_too_large_reply(req_id: Any = None) -> tuple[int, bytes, str]:
+    err = reject_response(
+        req_id,
+        f"upstream response exceeds max {MAX_RESPONSE_BYTES} bytes",
+        JSONRPC_SERVER_ERROR,
+    )
+    return 502, json.dumps(err).encode(), "application/json"
+
+
 def _forward(body: bytes, content_type: str) -> tuple[int, bytes, str]:
     assert STATE is not None
     headers = {
@@ -443,13 +530,16 @@ def _forward(body: bytes, content_type: str) -> tuple[int, bytes, str]:
     try:
         # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
         with urllib.request.urlopen(req, timeout=60) as resp:
-            payload = resp.read()
+            payload = read_upstream_bounded(resp, MAX_RESPONSE_BYTES)
             ctype = resp.headers.get("Content-Type", "application/json")
             return resp.status, payload, ctype
     except urllib.error.HTTPError as err:
-        payload = err.read()
-        ctype = err.headers.get("Content-Type", "application/json")
-        return err.code, payload, ctype
+        try:
+            payload = read_upstream_bounded(err, MAX_RESPONSE_BYTES)
+            ctype = err.headers.get("Content-Type", "application/json")
+            return err.code, payload, ctype
+        finally:
+            err.close()
 
 
 def _add_cors_headers(handler: BaseHTTPRequestHandler) -> None:
@@ -506,40 +596,68 @@ def handle_jsonrpc_body(body: bytes, content_type: str) -> tuple[int, bytes, str
             return _empty_rpc_reply()
         if reject is not None:
             return 200, json.dumps(reject).encode(), "application/json"
-        return _forward(body, content_type)
+        try:
+            return _forward(body, content_type)
+        except UpstreamBodyTooLarge:
+            return _upstream_too_large_reply(_request_id(items[0]))
 
     # Batch: if every element is allowed, forward the original body unchanged.
-    # (Upstream op-geth already omits notification responses correctly.)
+    # Notifications are OMIT_RESPONSE, so an all-allowed batch has no
+    # notification elements.
     if all(r is None for r in rejects):
-        return _forward(body, content_type)
+        try:
+            return _forward(body, content_type)
+        except UpstreamBodyTooLarge:
+            return _upstream_too_large_reply()
 
     # Mixed / all-rejected batch: check each element independently.
     # Forward allowed calls one-by-one; synthesise errors for the rest.
     # Preserve request order among Response objects; omit notifications entirely.
     out: list[Any] = []
     http_status = 200
+    assembled = 0
     for item, reject in zip(items, rejects):
         if reject is OMIT_RESPONSE:
             continue
         if reject is not None:
+            encoded = json.dumps(reject).encode()
+            assembled += len(encoded)
+            if assembled > MAX_RESPONSE_BYTES:
+                return _upstream_too_large_reply()
             out.append(reject)
             continue
-        status, payload, _ctype = _forward(json.dumps(item).encode(), "application/json")
+        try:
+            status, payload, _ctype = _forward(
+                json.dumps(item).encode(), "application/json"
+            )
+        except UpstreamBodyTooLarge:
+            err = reject_response(
+                _request_id(item),
+                f"upstream response exceeds max {MAX_RESPONSE_BYTES} bytes",
+                JSONRPC_SERVER_ERROR,
+            )
+            encoded = json.dumps(err).encode()
+            assembled += len(encoded)
+            if assembled > MAX_RESPONSE_BYTES:
+                return _upstream_too_large_reply()
+            if http_status == 200:
+                http_status = 502
+            out.append(err)
+            continue
+        assembled += len(payload)
+        if assembled > MAX_RESPONSE_BYTES:
+            return _upstream_too_large_reply()
         # Propagate the first non-2xx upstream status (matches single-call
         # passthrough). Later differing codes are ignored so clients still see
         # *a* failure rather than a silent HTTP 200 wrapping upstream 429/5xx.
         if not (200 <= status < 300) and http_status == 200:
             http_status = status
-        # Allowed notification: may reach upstream, but never emit a Response.
-        if is_jsonrpc_notification(item):
-            continue
         try:
             out.append(json.loads(payload.decode("utf-8")))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            req_id = item.get("id") if isinstance(item, dict) else None
             out.append(
                 reject_response(
-                    req_id,
+                    _request_id(item),
                     f"upstream returned non-JSON (HTTP {status})",
                     JSONRPC_SERVER_ERROR,
                 )
@@ -547,7 +665,10 @@ def handle_jsonrpc_body(body: bytes, content_type: str) -> tuple[int, bytes, str
     if not out:
         # JSON-RPC 2.0: if a batch yields no Response objects, return nothing.
         return _empty_rpc_reply()
-    return http_status, json.dumps(out).encode(), "application/json"
+    encoded_out = json.dumps(out).encode()
+    if len(encoded_out) > MAX_RESPONSE_BYTES:
+        return _upstream_too_large_reply()
+    return http_status, encoded_out, "application/json"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -627,7 +748,9 @@ def self_test() -> None:
         "eth_getFilterLogs",
         "eth_uninstallFilter",
     ):
-        assert is_method_allowed(m) is True, m
+        assert m in _T5_D1_ALLOWED_METHODS, m
+        assert is_method_allowed(m) is False, m
+    assert is_method_allowed("eth_getLogs") is True
     assert is_method_allowed("eth_newPendingTransactionFilter") is False  # mempool
     assert is_method_allowed("eth_newFilterEvil") is False  # prefix trap after #6
     assert is_method_allowed("admin_peers") is False
@@ -885,6 +1008,27 @@ def self_test() -> None:
         filter_single({"jsonrpc": "2.0", "method": "admin_peers", "params": []})
         is OMIT_RESPONSE
     )
+    # Allowlisted notifications are also omitted and never forwarded.
+    seen.clear()
+    status, payload, _ctype = handle_jsonrpc_body(
+        b'{"jsonrpc":"2.0","method":"eth_blockNumber","params":[]}',
+        "application/json",
+    )
+    assert status == 200 and payload == b""
+    assert seen == []
+    assert (
+        filter_single({"jsonrpc": "2.0", "method": "eth_blockNumber", "params": []})
+        is OMIT_RESPONSE
+    )
+    # Filter methods are rejected on the public read door.
+    seen.clear()
+    status, payload, _ctype = handle_jsonrpc_body(
+        b'{"jsonrpc":"2.0","id":1,"method":"eth_newFilter","params":[{}]}',
+        "application/json",
+    )
+    assert status == 200
+    assert json.loads(payload)["error"]["code"] == JSONRPC_METHOD_NOT_FOUND
+    assert seen == []
     # id:null is a request id, not a notification — still gets an error Response.
     null_id_reject = filter_single(
         {"jsonrpc": "2.0", "id": None, "method": "admin_peers", "params": []}
@@ -893,12 +1037,13 @@ def self_test() -> None:
     assert null_id_reject["error"]["code"] == JSONRPC_METHOD_NOT_FOUND
     assert null_id_reject["id"] is None
 
-    # Mixed batch: omit disallowed notification; keep correlated Responses only.
+    # Mixed batch: omit notifications; keep correlated Responses only.
     seen.clear()
     status, payload, _ctype = handle_jsonrpc_body(
         json.dumps(
             [
                 {"jsonrpc": "2.0", "method": "admin_peers", "params": []},
+                {"jsonrpc": "2.0", "method": "eth_blockNumber", "params": []},
                 {"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []},
                 {"jsonrpc": "2.0", "id": 2, "method": "txpool_status", "params": []},
             ]

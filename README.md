@@ -78,11 +78,11 @@ Clients on that network hit a **method-filter** on Render’s published `PORT` (
 | Fact | Detail |
 |---|---|
 | URL | Private live: `http://fortel2-replica-reth:10000`. Public replica: `https://fortel2-replica-rpc.onrender.com` (diskless gateway — see [Going public](#going-public)). Do not convert the replica pserv to Web. |
-| Surface | Read-only JSON-RPC allowlist (`eth` / `net` / `web3` reads + log/block filters) |
+| Surface | Read-only JSON-RPC allowlist (`eth` / `net` / `web3` reads). Log/block filters are rejected; use `eth_getLogs`. |
 | Writes | `eth_sendRawTransaction` is **rejected** (`-32601 method not allowed`) |
 | Lag | ~3 minutes behind the sequencer is **normal** — the replica derives from L1 batches, not P2P tip-follow |
 | Nightly window | Sequencer sleeps **23:45–00:15** `America/Los_Angeles`. The replica keeps serving whatever tip it already derived; new L2 progress pauses until the sequencer posts batches again after wake |
-| Filters | `eth_newFilter` / `eth_newBlockFilter` IDs are in-memory and die on every deploy/restart — clients must re-create on filter-not-found (not an outage) |
+| Filters | `eth_newFilter` / `eth_newBlockFilter` / `eth_getFilterChanges` / `eth_getFilterLogs` / `eth_uninstallFilter` are **rejected** (`-32601`). Those methods allocate in-memory EL state and are unsafe on an unauthenticated door. Poll with `eth_getLogs`. |
 | Rate limiting | On the replica itself: Render platform DDoS only — **no per-RPC / per-IP request rate limit** on Standard. Do **not** add an in-process limiter to `rpc-method-filter.py`. Per-IP limits belong on the diskless public gateway (and optional Cloudflare). |
 
 Filter source: vendored from ForteL2 `scripts/rpc-method-filter.py` (see header in `rpc-method-filter.py`). **Security fixes must be applied in both repos** (ForteL2 first, then copy here).
@@ -205,7 +205,7 @@ The gateway caches the reth private address for 30 seconds (`resolver … valid=
 |---|---|
 | Cloudflare (optional) | Volumetric DDoS. CNAME the custom domain to the `onrender.com` hostname, orange-cloud. Add a WAF rate-limit rule (e.g. 20 req/s per IP, burst 40). |
 | Gateway `limit_req` | Per-IP HTTP limit on the diskless Web Service (JSON-RPC batches count as one HTTP request). |
-| Method filter | Writes, admin/debug/txpool, oversize/chunked bodies (1 MiB). Already on the replica. |
+| Method filter | Writes, admin/debug/txpool, log/block filters, JSON-RPC notifications, oversize/chunked request bodies (1 MiB), and upstream replies over 8 MiB. Already on the replica. |
 | Render edge | Platform DDoS only — no per-RPC / per-IP limit on Standard. |
 
 Do not put a token bucket inside `rpc-method-filter.py`.
