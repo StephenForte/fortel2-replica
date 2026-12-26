@@ -1444,3 +1444,11 @@ Next free R-id is **R-0039**.
 This is an allowlist and buffering change in the vendored filter. It is not a rate limiter (R-0003). R-0007 still holds: `eth_getLogs`, `eth_call`, and `eth_getProof` stay unweighted, and a batch still counts as one HTTP request. ForteL2 `scripts/rpc-method-filter.py` needs the same security fix.
 
 Next free R-id is **R-0040**.
+
+## R-0040 — Filter rejects a short Content-Length upstream body
+
+*2026-12-25*
+
+R-0039 streams upstream replies with `HTTPResponse.read(n)`. That call returns `b""` on premature EOF and does not raise `IncompleteRead`. If the upstream declared `Content-Length` and closed after fewer bytes, the filter could return HTTP 200 with truncated JSON. After EOF, `read_upstream_bounded` now requires the declared length. A short body is HTTP 502 with JSON-RPC `-32000` `upstream response truncated`. The 8 MiB cap is unchanged.
+
+Next free R-id is **R-0041**.

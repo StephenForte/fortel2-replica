@@ -937,6 +937,86 @@ class UpstreamResponseCapTests(unittest.TestCase):
             else:
                 os.environ["L2_RPC_FILTER_UPSTREAM"] = saved
 
+    def test_short_content_length_is_not_returned_as_jsonrpc_success(self):
+        """Premature EOF before Content-Length must fail closed, not HTTP 200."""
+        import os
+        import socket
+        import threading
+
+        mod = self._load()
+        full = b'{"jsonrpc":"2.0","id":1,"result":"0x354"}'
+        partial = full[:20]
+
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def serve() -> None:
+            conn, _addr = srv.accept()
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                + f"Content-Length: {len(full)}\r\nConnection: close\r\n\r\n".encode()
+                + partial
+            )
+            conn.shutdown(socket.SHUT_WR)
+            conn.close()
+            srv.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        saved = os.environ.get("L2_RPC_FILTER_UPSTREAM")
+        try:
+            os.environ["L2_RPC_FILTER_UPSTREAM"] = f"http://127.0.0.1:{port}"
+            mod.STATE = mod.FilterState()
+            status, payload, _ctype = mod.handle_jsonrpc_body(
+                b'{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}',
+                "application/json",
+            )
+            self.assertEqual(502, status)
+            parsed = json.loads(payload)
+            self.assertEqual(1, parsed["id"])
+            self.assertEqual(mod.JSONRPC_SERVER_ERROR, parsed["error"]["code"])
+            self.assertEqual("upstream response truncated", parsed["error"]["message"])
+            self.assertNotEqual(partial, payload)
+            self.assertNotIn(b'"result"', payload)
+        finally:
+            mod.STATE = None
+            if saved is None:
+                os.environ.pop("L2_RPC_FILTER_UPSTREAM", None)
+            else:
+                os.environ["L2_RPC_FILTER_UPSTREAM"] = saved
+
+    def test_read_upstream_bounded_rejects_short_declared_length(self):
+        mod = self._load()
+
+        class _Resp:
+            headers = {"Content-Length": "41"}
+
+            def __init__(self) -> None:
+                self._buf = b'{"jsonrpc":"2.0","id"'
+                self._off = 0
+
+            def read(self, n=-1):
+                if self._off >= len(self._buf):
+                    return b""
+                if n is None or n < 0:
+                    data = self._buf[self._off :]
+                    self._off = len(self._buf)
+                    return data
+                data = self._buf[self._off : self._off + n]
+                self._off += len(data)
+                return data
+
+        with self.assertRaises(mod.UpstreamBodyTruncated):
+            mod.read_upstream_bounded(_Resp(), mod.MAX_RESPONSE_BYTES)
+
 
 if __name__ == "__main__":
     unittest.main()

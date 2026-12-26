@@ -18,7 +18,8 @@ MR-2 adaptations in this repo (keep in sync when pulling fixes from ForteL2):
   - HTTP/1.1 keep-alive: unread/oversize bodies close the connection (no smuggle)
   - Chunk-size lines, trailers, and trailer count share MAX_BODY_BYTES / line caps
   - Upstream response bodies are read with a MAX_RESPONSE_BYTES budget; oversize
-    replies are aborted and never returned as a truncated JSON-RPC success
+    replies and short Content-Length bodies are aborted and never returned as
+    a truncated JSON-RPC success
   - fortel2_versions lives in SEQUENCER_HOST_VERSION_METHODS, not ALLOWED_METHODS,
     and is forwarded only when the upstream is remote (sequencer-read). A
     loopback upstream (the replica) rejects it with -32601
@@ -162,6 +163,10 @@ OMIT_RESPONSE: object = object()
 
 class UpstreamBodyTooLarge(ValueError):
     """Upstream JSON-RPC body exceeded MAX_RESPONSE_BYTES."""
+
+
+class UpstreamBodyTruncated(ValueError):
+    """Upstream closed before sending its declared Content-Length."""
 
 # Match op-geth --http.corsdomain=* so browser SOS / explorer clients work.
 CORS_ALLOW_ORIGIN = "*"
@@ -473,6 +478,10 @@ def read_upstream_bounded(resp: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> byt
     slurped in one allocation. Stops at max_bytes+1 and raises rather than
     returning a truncated JSON-RPC payload. The caller closes the response
     without draining the remainder.
+
+    HTTPResponse.read(n) returns b"" on premature EOF and does not raise
+    IncompleteRead. If Content-Length was declared, require that many bytes
+    before accepting EOF.
     """
     declared = _declared_content_length(getattr(resp, "headers", None))
     if declared is not None and declared > max_bytes:
@@ -494,6 +503,10 @@ def read_upstream_bounded(resp: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> byt
             raise UpstreamBodyTooLarge(
                 f"upstream response exceeds max {max_bytes} bytes"
             )
+    if declared is not None and total != declared:
+        raise UpstreamBodyTruncated(
+            f"upstream response truncated: got {total} of {declared} bytes"
+        )
     return b"".join(chunks)
 
 
@@ -507,6 +520,15 @@ def _upstream_too_large_reply(req_id: Any = None) -> tuple[int, bytes, str]:
     err = reject_response(
         req_id,
         f"upstream response exceeds max {MAX_RESPONSE_BYTES} bytes",
+        JSONRPC_SERVER_ERROR,
+    )
+    return 502, json.dumps(err).encode(), "application/json"
+
+
+def _upstream_truncated_reply(req_id: Any = None) -> tuple[int, bytes, str]:
+    err = reject_response(
+        req_id,
+        "upstream response truncated",
         JSONRPC_SERVER_ERROR,
     )
     return 502, json.dumps(err).encode(), "application/json"
@@ -600,6 +622,8 @@ def handle_jsonrpc_body(body: bytes, content_type: str) -> tuple[int, bytes, str
             return _forward(body, content_type)
         except UpstreamBodyTooLarge:
             return _upstream_too_large_reply(_request_id(items[0]))
+        except UpstreamBodyTruncated:
+            return _upstream_truncated_reply(_request_id(items[0]))
 
     # Batch: if every element is allowed, forward the original body unchanged.
     # Notifications are OMIT_RESPONSE, so an all-allowed batch has no
@@ -609,6 +633,8 @@ def handle_jsonrpc_body(body: bytes, content_type: str) -> tuple[int, bytes, str
             return _forward(body, content_type)
         except UpstreamBodyTooLarge:
             return _upstream_too_large_reply()
+        except UpstreamBodyTruncated:
+            return _upstream_truncated_reply()
 
     # Mixed / all-rejected batch: check each element independently.
     # Forward allowed calls one-by-one; synthesise errors for the rest.
@@ -634,6 +660,20 @@ def handle_jsonrpc_body(body: bytes, content_type: str) -> tuple[int, bytes, str
             err = reject_response(
                 _request_id(item),
                 f"upstream response exceeds max {MAX_RESPONSE_BYTES} bytes",
+                JSONRPC_SERVER_ERROR,
+            )
+            encoded = json.dumps(err).encode()
+            assembled += len(encoded)
+            if assembled > MAX_RESPONSE_BYTES:
+                return _upstream_too_large_reply()
+            if http_status == 200:
+                http_status = 502
+            out.append(err)
+            continue
+        except UpstreamBodyTruncated:
+            err = reject_response(
+                _request_id(item),
+                "upstream response truncated",
                 JSONRPC_SERVER_ERROR,
             )
             encoded = json.dumps(err).encode()
