@@ -848,7 +848,7 @@ printf '%064d\n' 0
         self.assertIn("--l1.cache-size=128", log)
         self.assertIn("--l1.max-concurrency=2", log)
         self.assertIn("--l1.rpc-max-batch-size=5", log)
-        self.assertIn("--l1.rpckind=quicknode", log)
+        self.assertIn("--l1.rpckind=standard", log)
         self.assertIn("--l2.enginekind=reth", log)
         self.assertIn("--sequencer.enabled=false", log)
         self.assertIn("--p2p.disable=true", log)
@@ -994,7 +994,7 @@ printf '%064d\n' 0
                 "L1_CACHE_SIZE": "64",
                 "L1_MAX_CONCURRENCY": "3",
                 "L1_RPC_MAX_BATCH_SIZE": "8",
-                "L1_RPC_KIND": "standard",
+                "L1_RPC_KIND": "basic",
                 "PORT": "10000",
                 "L2_HTTP_PORT": "9999",  # PORT must win for the public filter
                 "L2_GETH_HTTP_PORT": str(el_port),
@@ -1018,7 +1018,7 @@ printf '%064d\n' 0
         self.assertIn("--l1.cache-size=64", log)
         self.assertIn("--l1.max-concurrency=3", log)
         self.assertIn("--l1.rpc-max-batch-size=8", log)
-        self.assertIn("--l1.rpckind=standard", log)
+        self.assertIn("--l1.rpckind=basic", log)
         self.assertIn("--l1.beacon.slot-duration-override=6", log)
         self.assertIn("--l2=http://127.0.0.1:8559", log)
         self.assertIn("--rpc.port=9549", log)

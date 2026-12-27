@@ -47,10 +47,9 @@ L1_MAX_CONCURRENCY="${L1_MAX_CONCURRENCY:-2}"
 L1_RPC_MAX_BATCH_SIZE="${L1_RPC_MAX_BATCH_SIZE:-5}"
 # How often to check that both long-running processes are alive.
 PROCESS_POLL_INTERVAL_SECS="${PROCESS_POLL_INTERVAL_SECS:-1}"
-# --l1.rpckind. Default quicknode when the router / FORCE=metered serves QuickNode.
-# The router's public-overnight leg is publicnode (D-0105: 0 receipts) — initial
-# sync must use L1_RPC_FORCE=metered; do not silently switch kind.
-L1_RPC_KIND="${L1_RPC_KIND:-quicknode}"
+# Use eth_getBlockReceipts even on QuickNode. Its debug_getRawReceipts
+# method returned HTTP 403 on Sepolia (R-0041). Routing is independent.
+L1_RPC_KIND="${L1_RPC_KIND:-standard}"
 # Marker for Docker HEALTHCHECK: absent → probe fails (health=starting during
 # --start-period). Keep off the persistent volume so a prior run cannot leave
 # a stale ready flag.

@@ -131,7 +131,7 @@ Dashboard only — **New → Private Service**, not **New → Blueprint**, not *
 | Key | Value |
 |---|---|
 | `L1_RPC_URL` | Your Sepolia HTTPS endpoint. PublicNode is smoke-test only (D-0105). |
-| `L1_RPC_KIND` | Must match that URL (`standard` for PublicNode, `quicknode` for QuickNode). The image default is `quicknode`; a PublicNode URL with that default is the same provider-pair mismatch compose already fixed. |
+| `L1_RPC_KIND` | Defaults to `standard` for both QuickNode and PublicNode. Keep this setting on QuickNode to use `eth_getBlockReceipts` (R-0041). |
 
 Deploy. After env edits, Manual Deploy or restart so the container picks them up. Catch-up is the same as laptop: `current_l1` climbs immediately; `safe_l2` stays `0` until derivation reaches posted batches.
 

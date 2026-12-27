@@ -38,8 +38,8 @@ LOOPBACK = frozenset({"127.0.0.1", "::1"})
 # default URL cannot silently keep a stale kind.
 KIND_BY_HOST_SUFFIX = (
     ("publicnode.com", "standard"),
-    ("quiknode.pro", "quicknode"),
-    ("quicknode.com", "quicknode"),
+    ("quiknode.pro", "standard"),
+    ("quicknode.com", "standard"),
     ("alchemy.com", "alchemy"),
     ("infura.io", "infura"),
 )
