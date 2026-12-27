@@ -93,7 +93,7 @@ services:
       - key: L1_RPC_MAX_BATCH_SIZE
         value: "5"
       - key: L1_RPC_KIND
-        value: quicknode
+        value: standard
       - key: TZ
         value: America/Los_Angeles
       # Initial derive is metered only. Re-enable schedule after catch-up

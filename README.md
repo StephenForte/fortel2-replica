@@ -336,7 +336,7 @@ On a Blueprint-managed service these come from sync. On a dashboard-created serv
 | `RETH_CROSS_BLOCK_CACHE_MB` | `256` |
 | `RETH_RPC_CACHE_MAX_BLOCKS` | `256` |
 | `OP_NODE_GOMEMLIMIT` | `768MiB` |
-| `L1_RPC_KIND` | `quicknode` (reth pserv; after snapshot restore use `L1_RPC_FORCE=public`) |
+| `L1_RPC_KIND` | Defaults to `standard` for both QuickNode and PublicNode. Keep this setting on QuickNode to use `eth_getBlockReceipts` (R-0041). `L1_RPC_FORCE` controls routing separately. |
 | `L1_RPC_FORCE` | `metered` until snapshot restore (R-0014); then `public` |
 | `L1_CACHE_SIZE` | `128` |
 | `L1_MAX_CONCURRENCY` | `2` |

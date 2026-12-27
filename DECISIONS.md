@@ -1451,4 +1451,12 @@ Next free R-id is **R-0040**.
 
 R-0039 streams upstream replies with `HTTPResponse.read(n)`. That call returns `b""` on premature EOF and does not raise `IncompleteRead`. If the upstream declared `Content-Length` and closed after fewer bytes, the filter could return HTTP 200 with truncated JSON. After EOF, `read_upstream_bounded` now requires the declared length. A short body is HTTP 502 with JSON-RPC `-32000` `upstream response truncated`. The 8 MiB cap is unchanged.
 
-Next free R-id is **R-0041**.
+## R-0041 — Default to standard L1 receipts on QuickNode
+
+On December 26, 2026, the ForteL2 sequencer stalled at block 5,449,022. The Mac mini's QuickNode Sepolia endpoint rejected `debug_getRawReceipts` with HTTP 403 and RPC error `-32612`. The same endpoint returned all 247 receipts for Sepolia block 12,419,785 via `eth_getBlockReceipts`. The reason for the rejection remains unconfirmed. See [ForteL2 D-0183](https://github.com/StephenForte/ForteL2/pull/325).
+
+Switching the sequencer to `standard` restored production. Render followed the recovery batch without intervention and matched the sequencer's safe block 5,454,931 by hash. Previous Render boot logs recorded `rpckind=standard`, but the replica image fallback and Blueprint still specified `quicknode`.
+
+Use `standard` in both places to match Compose and `.env.example`. Explicit `L1_RPC_KIND` overrides still take precedence. This changes the receipt method for unconfigured starts and leaves L1 routing alone. Do not re-apply the Blueprint.
+
+Next free R-id is **R-0042**.

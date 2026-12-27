@@ -139,6 +139,7 @@ class RenderYamlTests(unittest.TestCase):
             if "name: fortel2-replica-reth\n" in block
             and "fortel2-replica-reth-rpc" not in block.split("name:", 1)[-1][:40]
         )
+        self.assertRegex(reth, r"(?m)^\s*- key: L1_RPC_KIND\n\s+value: standard$")
         self.assertIn("L1_RPC_FORCE", reth)
         self.assertIn("value: metered", reth)
         self.assertIn("RETH_CROSS_BLOCK_CACHE_MB", reth)
