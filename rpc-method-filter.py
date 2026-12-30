@@ -23,6 +23,9 @@ MR-2 adaptations in this repo (keep in sync when pulling fixes from ForteL2):
   - fortel2_versions lives in SEQUENCER_HOST_VERSION_METHODS, not ALLOWED_METHODS,
     and is forwarded only when the upstream is remote (sequencer-read). A
     loopback upstream (the replica) rejects it with -32601
+  - R-0042 / ForteL2 D-0188 limits. Remote upstream only: an in-flight cap and
+    a total deadline per POST. Both doors: a batch cap, a total body-read
+    deadline, and an idle timeout. The loopback door is deliberately uncapped
 
 Fixes for the filter logic must be applied in BOTH repos (ForteL2 first, then here).
 
@@ -49,17 +52,26 @@ Env:
   CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET
                            required when upstream is remote; attached as
                            CF-Access-Client-* headers. Never logged.
+  L2_RPC_FILTER_MAX_INFLIGHT
+                           POSTs with forwarded work in flight at once, remote
+                           upstream only (default 4, integer >= 1). Ignored on
+                           a loopback upstream.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
+import socket
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from urllib.parse import urlparse
 
 # Exact T5-D1 allowlist from ForteL2 @ 21b2bb66ab3d70ca96cad0fc3dfc0745204e7f54.
@@ -155,6 +167,25 @@ MAX_TRAILER_LINES = 64
 # on the replica, and is the whole Web Service on sequencer-read.
 MAX_RESPONSE_BYTES = 8 * MAX_BODY_BYTES  # 8 MiB
 UPSTREAM_READ_CHUNK = 65_536
+DOWNSTREAM_READ_CHUNK = 65_536
+DOWNSTREAM_WRITE_CHUNK = 65_536
+
+# R-0042 / ForteL2 D-0188. The first four apply only to a remote upstream.
+DEFAULT_MAX_INFLIGHT = 4
+MAX_SLOT_WAITERS = 64
+SLOT_WAIT_SECS = 5.0
+# Must stay above the origin filter's 30 s: giving up first frees a slot here
+# while the origin is still working on the request.
+REQUEST_DEADLINE_SECS = 40.0
+# Loopback upstream: urllib's per-operation timeout, not a total.
+LOOPBACK_FORWARD_TIMEOUT_SECS = 60.0
+# A floor, not a tunable: gateway/status.html sends batches of exactly 100.
+MAX_BATCH_ITEMS = 100
+BODY_READ_DEADLINE_SECS = 15.0
+IDLE_TIMEOUT_SECS = 120.0
+
+# Before Python 3.10 socket.timeout is not a TimeoutError.
+_TIMEOUT_TYPES = (TimeoutError, socket.timeout)
 
 # Sentinel from filter_single: request must not reach upstream and must not
 # produce a JSON-RPC Response (notification with absent "id").
@@ -167,6 +198,65 @@ class UpstreamBodyTooLarge(ValueError):
 
 class UpstreamBodyTruncated(ValueError):
     """Upstream closed before sending its declared Content-Length."""
+
+
+class UpstreamTimeout(Exception):
+    """A forward ran out of time. The upstream may still be working on it."""
+
+
+class FilterBusy(Exception):
+    """No in-flight slot came free in time; nothing was forwarded."""
+
+    def __init__(self, req_id: Any = None) -> None:
+        super().__init__("filter busy; request not forwarded")
+        self.req_id = req_id
+
+
+class BodyReadTimeout(ValueError):
+    """The client did not deliver its request body within the total deadline."""
+
+
+class InflightGate:
+    """Counting gate with a bounded, time-limited queue (R-0042).
+
+    Bounds concurrency only. It is not a rate limiter and knows nothing about
+    clients (R-0003).
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._active = 0
+        self._waiting = 0
+        self._cond = threading.Condition()
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    def acquire(self) -> bool:
+        with self._cond:
+            # Newcomers queue behind existing waiters instead of barging.
+            if self._active < self._limit and self._waiting == 0:
+                self._active += 1
+                return True
+            if self._waiting >= MAX_SLOT_WAITERS:
+                return False
+            self._waiting += 1
+            try:
+                if not self._cond.wait_for(
+                    lambda: self._active < self._limit, timeout=SLOT_WAIT_SECS
+                ):
+                    return False
+                self._active += 1
+                return True
+            finally:
+                self._waiting -= 1
+
+    def release(self) -> None:
+        with self._cond:
+            self._active -= 1
+            self._cond.notify()
+
 
 # Match op-geth --http.corsdomain=* so browser SOS / explorer clients work.
 CORS_ALLOW_ORIGIN = "*"
@@ -408,6 +498,62 @@ def read_chunked_body(rfile, max_bytes: int = MAX_BODY_BYTES) -> bytes:
     return b"".join(chunks)
 
 
+class DeadlineReader:
+    """Bound the total time spent reading from a client socket.
+
+    A socket timeout restarts on every recv, so one byte every few seconds
+    never trips it. This does at most one recv per step and shrinks the socket
+    timeout to the time left before each one. The caller restores the timeout.
+    """
+
+    def __init__(self, rfile: Any, sock: Any, seconds: float) -> None:
+        self._rfile = rfile
+        self._sock = sock
+        self._seconds = seconds
+        self._deadline = time.monotonic() + seconds
+
+    def _expired(self) -> BodyReadTimeout:
+        return BodyReadTimeout(f"body not received within {self._seconds:g} s")
+
+    def _arm(self) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise self._expired()
+        self._sock.settimeout(remaining)
+
+    def read(self, size: int) -> bytes:
+        chunks: list[bytes] = []
+        left = size
+        while left > 0:
+            self._arm()
+            try:
+                chunk = self._rfile.read1(min(left, DOWNSTREAM_READ_CHUNK))
+            except _TIMEOUT_TYPES:
+                raise self._expired() from None
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        return b"".join(chunks)
+
+    def readline(self, limit: int) -> bytes:
+        line = b""
+        while len(line) < limit:
+            self._arm()
+            try:
+                buffered = self._rfile.peek(1)
+            except _TIMEOUT_TYPES:
+                raise self._expired() from None
+            if not buffered:
+                break
+            newline = buffered.find(b"\n")
+            take = len(buffered) if newline < 0 else newline + 1
+            line += self._rfile.read(min(take, limit - len(line)))
+            if line.endswith(b"\n"):
+                break
+        return line
+
+
 def read_http_body(headers, rfile, max_bytes: int = MAX_BODY_BYTES) -> bytes:
     """
     Read a request body supporting Content-Length and Transfer-Encoding: chunked.
@@ -441,6 +587,15 @@ def read_http_body(headers, rfile, max_bytes: int = MAX_BODY_BYTES) -> bytes:
 STATE: Optional["FilterState"] = None
 
 
+def max_inflight_from_env() -> int:
+    raw = _env("L2_RPC_FILTER_MAX_INFLIGHT", str(DEFAULT_MAX_INFLIGHT))
+    if not re.fullmatch(r"[0-9]+", raw) or int(raw) < 1:
+        raise SystemExit(
+            f"ERROR: L2_RPC_FILTER_MAX_INFLIGHT must be an integer >= 1 (got {raw!r})"
+        )
+    return int(raw)
+
+
 class FilterState:
     def __init__(self) -> None:
         upstream = _env("L2_RPC_FILTER_UPSTREAM", "http://127.0.0.1:8546")
@@ -454,6 +609,11 @@ class FilterState:
                 "ERROR: remote upstream requires CF_ACCESS_CLIENT_ID and "
                 "CF_ACCESS_CLIENT_SECRET"
             )
+        # None on loopback: SettlementOS reads the replica through that door
+        # and its concurrency was never measured.
+        self.gate: Optional[InflightGate] = (
+            InflightGate(max_inflight_from_env()) if self.remote else None
+        )
 
 
 def _declared_content_length(headers: Any) -> Optional[int]:
@@ -471,7 +631,22 @@ def _declared_content_length(headers: Any) -> Optional[int]:
     return length
 
 
-def read_upstream_bounded(resp: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
+def _upstream_socket(resp: Any) -> Any:
+    """Socket under an HTTPResponse or HTTPError, or None if not reachable."""
+    fp = getattr(resp, "fp", None)
+    while fp is not None:
+        sock = getattr(getattr(fp, "raw", None), "_sock", None)
+        if sock is not None:
+            return sock
+        fp = getattr(fp, "fp", None)
+    return None
+
+
+def read_upstream_bounded(
+    resp: Any,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+    deadline: Optional[float] = None,
+) -> bytes:
     """Read an upstream body with a hard byte budget.
 
     Streams in chunks instead of resp.read() so a huge reply cannot be
@@ -482,17 +657,34 @@ def read_upstream_bounded(resp: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> byt
     HTTPResponse.read(n) returns b"" on premature EOF and does not raise
     IncompleteRead. If Content-Length was declared, require that many bytes
     before accepting EOF.
+
+    With a deadline (time.monotonic() value), each step does at most one recv
+    with the socket timeout set to the time left, so a trickling upstream
+    cannot stretch the total.
     """
     declared = _declared_content_length(getattr(resp, "headers", None))
     if declared is not None and declared > max_bytes:
         raise UpstreamBodyTooLarge(
             f"upstream response exceeds max {max_bytes} bytes"
         )
+    read = resp.read
+    sock = None
+    if deadline is not None:
+        read = getattr(resp, "read1", resp.read)
+        sock = _upstream_socket(resp)
     chunks: list[bytes] = []
     total = 0
-    while True:
+    # Stop at the declared length: older HTTPResponse.read1 does not track it
+    # and would block for bytes that are not coming.
+    while declared is None or total != declared:
         want = min(UPSTREAM_READ_CHUNK, max_bytes + 1 - total)
-        chunk = resp.read(want)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise UpstreamTimeout("upstream timeout")
+            if sock is not None:
+                sock.settimeout(remaining)
+        chunk = read(want)
         if not chunk:
             break
         if isinstance(chunk, str):
@@ -534,7 +726,28 @@ def _upstream_truncated_reply(req_id: Any = None) -> tuple[int, bytes, str]:
     return 502, json.dumps(err).encode(), "application/json"
 
 
-def _forward(body: bytes, content_type: str) -> tuple[int, bytes, str]:
+def _upstream_timeout_reply(req_id: Any = None) -> tuple[int, bytes, str]:
+    err = reject_response(req_id, "upstream timeout", JSONRPC_SERVER_ERROR)
+    return 502, json.dumps(err).encode(), "application/json"
+
+
+def _forward(
+    body: bytes, content_type: str, deadline: Optional[float] = None
+) -> tuple[int, bytes, str]:
+    """POST once upstream; never retried. Any timeout becomes UpstreamTimeout."""
+    try:
+        return _forward_once(body, content_type, deadline)
+    except _TIMEOUT_TYPES:
+        raise UpstreamTimeout("upstream timeout") from None
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, _TIMEOUT_TYPES):
+            raise UpstreamTimeout("upstream timeout") from None
+        raise
+
+
+def _forward_once(
+    body: bytes, content_type: str, deadline: Optional[float]
+) -> tuple[int, bytes, str]:
     assert STATE is not None
     headers = {
         "Content-Type": content_type or "application/json",
@@ -549,19 +762,54 @@ def _forward(body: bytes, content_type: str) -> tuple[int, bytes, str]:
         method="POST",
         headers=headers,
     )
+    timeout = LOOPBACK_FORWARD_TIMEOUT_SECS
+    if deadline is not None:
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            raise UpstreamTimeout("upstream timeout")
     try:
         # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            payload = read_upstream_bounded(resp, MAX_RESPONSE_BYTES)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = read_upstream_bounded(resp, MAX_RESPONSE_BYTES, deadline)
             ctype = resp.headers.get("Content-Type", "application/json")
             return resp.status, payload, ctype
     except urllib.error.HTTPError as err:
         try:
-            payload = read_upstream_bounded(err, MAX_RESPONSE_BYTES)
+            payload = read_upstream_bounded(err, MAX_RESPONSE_BYTES, deadline)
             ctype = err.headers.get("Content-Type", "application/json")
             return err.code, payload, ctype
         finally:
             err.close()
+
+
+@contextmanager
+def _forwarding_slot(req_id: Any = None) -> Iterator[Optional[float]]:
+    """Hold one in-flight slot; yield the deadline for all work done under it.
+
+    Loopback upstream: no slot and no deadline (yields None).
+    """
+    assert STATE is not None
+    gate = STATE.gate
+    if gate is None:
+        yield None
+        return
+    if not gate.acquire():
+        raise FilterBusy(req_id)
+    try:
+        yield time.monotonic() + REQUEST_DEADLINE_SECS
+    finally:
+        gate.release()
+
+
+def _exception_text(exc: BaseException) -> str:
+    """Exception text that is safe to return to a client.
+
+    http.client quotes a malformed header value in its ValueError, which here
+    could be an Access credential. Socket and TLS errors never carry headers.
+    """
+    if isinstance(exc, OSError) or not _remote_upstream():
+        return str(exc)
+    return type(exc).__name__
 
 
 def _add_cors_headers(handler: BaseHTTPRequestHandler) -> None:
@@ -577,9 +825,12 @@ def _write_json(
     payload: bytes,
     ctype: str = "application/json",
     close: bool = False,
+    retry_after: Optional[int] = None,
 ) -> None:
     handler.send_response(status)
     _add_cors_headers(handler)
+    if retry_after is not None:
+        handler.send_header("Retry-After", str(retry_after))
     if close:
         # RFC 9112 §9.6: a server that does not consume the entire request
         # body MUST close rather than reuse the connection. Keep-alive after
@@ -589,8 +840,11 @@ def _write_json(
     handler.send_header("Content-Type", ctype)
     handler.send_header("Content-Length", str(len(payload)))
     handler.end_headers()
-    if payload:
-        handler.wfile.write(payload)
+    # sendall treats the socket timeout as a total. Writing in pieces keeps it
+    # an idle limit, so a slow client can still take a full 8 MiB reply.
+    view = memoryview(payload)
+    for start in range(0, len(view), DOWNSTREAM_WRITE_CHUNK):
+        handler.wfile.write(view[start : start + DOWNSTREAM_WRITE_CHUNK])
 
 
 def _empty_rpc_reply() -> tuple[int, bytes, str]:
@@ -606,6 +860,12 @@ def handle_jsonrpc_body(body: bytes, content_type: str) -> tuple[int, bytes, str
         err = reject_response(None, "parse error", JSONRPC_PARSE_ERROR)
         return 200, json.dumps(err).encode(), "application/json"
 
+    if isinstance(parsed, list) and len(parsed) > MAX_BATCH_ITEMS:
+        err = reject_response(
+            None, f"batch exceeds max {MAX_BATCH_ITEMS} items", JSONRPC_INVALID_REQUEST
+        )
+        return 200, json.dumps(err).encode(), "application/json"
+
     kind, items, rejects = classify_body(parsed)
 
     if kind == "empty_batch":
@@ -618,33 +878,63 @@ def handle_jsonrpc_body(body: bytes, content_type: str) -> tuple[int, bytes, str
             return _empty_rpc_reply()
         if reject is not None:
             return 200, json.dumps(reject).encode(), "application/json"
+        req_id = _request_id(items[0])
         try:
-            return _forward(body, content_type)
+            with _forwarding_slot(req_id) as deadline:
+                return _forward(body, content_type, deadline)
         except UpstreamBodyTooLarge:
-            return _upstream_too_large_reply(_request_id(items[0]))
+            return _upstream_too_large_reply(req_id)
         except UpstreamBodyTruncated:
-            return _upstream_truncated_reply(_request_id(items[0]))
+            return _upstream_truncated_reply(req_id)
+        except UpstreamTimeout:
+            return _upstream_timeout_reply(req_id)
 
     # Batch: if every element is allowed, forward the original body unchanged.
     # Notifications are OMIT_RESPONSE, so an all-allowed batch has no
     # notification elements.
     if all(r is None for r in rejects):
         try:
-            return _forward(body, content_type)
+            with _forwarding_slot() as deadline:
+                return _forward(body, content_type, deadline)
         except UpstreamBodyTooLarge:
             return _upstream_too_large_reply()
         except UpstreamBodyTruncated:
             return _upstream_truncated_reply()
+        except UpstreamTimeout:
+            return _upstream_timeout_reply()
 
-    # Mixed / all-rejected batch: check each element independently.
-    # Forward allowed calls one-by-one; synthesise errors for the rest.
-    # Preserve request order among Response objects; omit notifications entirely.
+    if any(r is None for r in rejects):
+        with _forwarding_slot() as deadline:
+            return _assemble_batch(items, rejects, deadline)
+    return _assemble_batch(items, rejects, None)
+
+
+def _assemble_batch(
+    items: list[Any], rejects: list[Any], deadline: Optional[float]
+) -> tuple[int, bytes, str]:
+    """Mixed / all-rejected batch: check each element independently.
+
+    Forward allowed calls one-by-one; synthesise errors for the rest.
+    Preserve request order among Response objects; omit notifications entirely.
+    After one forward times out, the remaining allowed calls are not sent.
+    """
     out: list[Any] = []
     http_status = 200
     assembled = 0
+    timed_out = False
     for item, reject in zip(items, rejects):
         if reject is OMIT_RESPONSE:
             continue
+        if reject is None and (
+            timed_out or (deadline is not None and time.monotonic() >= deadline)
+        ):
+            timed_out = True
+            http_status = 502 if http_status == 200 else http_status
+            reject = reject_response(
+                _request_id(item),
+                "not executed: request deadline exceeded",
+                JSONRPC_SERVER_ERROR,
+            )
         if reject is not None:
             encoded = json.dumps(reject).encode()
             assembled += len(encoded)
@@ -654,8 +944,20 @@ def handle_jsonrpc_body(body: bytes, content_type: str) -> tuple[int, bytes, str
             continue
         try:
             status, payload, _ctype = _forward(
-                json.dumps(item).encode(), "application/json"
+                json.dumps(item).encode(), "application/json", deadline
             )
+        except UpstreamTimeout:
+            timed_out = True
+            err = reject_response(
+                _request_id(item), "upstream timeout", JSONRPC_SERVER_ERROR
+            )
+            assembled += len(json.dumps(err).encode())
+            if assembled > MAX_RESPONSE_BYTES:
+                return _upstream_too_large_reply()
+            if http_status == 200:
+                http_status = 502
+            out.append(err)
+            continue
         except UpstreamBodyTooLarge:
             err = reject_response(
                 _request_id(item),
@@ -716,6 +1018,8 @@ class Handler(BaseHTTPRequestHandler):
     # Suppress "Server: BaseHTTP/0.6 Python/x.y" on a tunnel-facing door.
     server_version = "fortel2-rpc-filter/1"
     sys_version = ""
+    # Applied to the client socket by StreamRequestHandler.setup().
+    timeout = IDLE_TIMEOUT_SECS
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
@@ -728,8 +1032,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self) -> None:  # noqa: N802
+        reader = DeadlineReader(self.rfile, self.connection, BODY_READ_DEADLINE_SECS)
         try:
-            body = read_http_body(self.headers, self.rfile)
+            try:
+                body = read_http_body(self.headers, reader)
+            finally:
+                self.connection.settimeout(self.timeout)
         except ValueError as exc:
             msg = reject_response(None, f"bad request body: {exc}", JSONRPC_INVALID_REQUEST)
             _write_json(self, 400, json.dumps(msg).encode(), close=True)
@@ -737,8 +1045,14 @@ class Handler(BaseHTTPRequestHandler):
         ctype = self.headers.get("Content-Type", "application/json")
         try:
             status, payload, out_ctype = handle_jsonrpc_body(body, ctype)
+        except FilterBusy as exc:
+            msg = reject_response(exc.req_id, str(exc), JSONRPC_SERVER_ERROR)
+            _write_json(self, 503, json.dumps(msg).encode(), retry_after=1)
+            return
         except Exception as exc:  # noqa: BLE001
-            msg = reject_response(None, f"filter error: {exc}", JSONRPC_SERVER_ERROR)
+            msg = reject_response(
+                None, f"filter error: {_exception_text(exc)}", JSONRPC_SERVER_ERROR
+            )
             _write_json(self, 502, json.dumps(msg).encode())
             return
         _write_json(self, status, payload, out_ctype)
@@ -1171,7 +1485,8 @@ def main() -> int:
     print(
         f"rpc-method-filter: listening on http://{host}:{port} "
         f"upstream={STATE.upstream} remote={STATE.remote} "
-        f"allowlist={len(ALLOWED_METHODS)} methods",
+        f"allowlist={len(ALLOWED_METHODS)} methods "
+        f"max_inflight={STATE.gate.limit if STATE.gate else 'uncapped'}",
         flush=True,
     )
     server = ThreadingHTTPServer((host, port), Handler)

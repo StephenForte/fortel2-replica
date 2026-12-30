@@ -1460,3 +1460,34 @@ Switching the sequencer to `standard` restored production. Render followed the r
 Use `standard` in both places to match Compose and `.env.example`. Explicit `L1_RPC_KIND` overrides still take precedence. This changes the receipt method for unconfigured starts and leaves L1 routing alone. Do not re-apply the Blueprint.
 
 Next free R-id is **R-0042**.
+
+## R-0042 — The method filter bounds concurrency and duration; it still has no rate limiter
+
+*2026-12-30 · implements ForteL2 D-0188 (RPC-2) · amends R-0003 · corrects R-0009's "Rate limit" note*
+
+`fortel2-sequencer-rpc` is public and forwards to the live sequencer. With fakes, 150 parallel calls all reached the EL at once, and one denied method plus 200 allowed calls became 200 origin requests, because this copy unrolls a mixed batch. The origin cannot see that, so this door needs its own limits.
+
+| Limit | Value | Door |
+|---|---|---|
+| POSTs with forwarded work in flight | 4 (`L2_RPC_FILTER_MAX_INFLIGHT`) | remote upstream only |
+| Wait for a slot, then HTTP 503 + `Retry-After: 1` | 5 s, at most 64 waiting | remote upstream only |
+| Forwarded work per POST | 40 s total | remote upstream only |
+| Batch items | 100 | both |
+| Reading a request body | 15 s total, then close | both |
+| Idle connection | 120 s | both |
+
+**Amends R-0003.** A concurrency bound is allowed inside `rpc-method-filter.py`. A per-IP limiter, a token bucket or any other rate limiter still is not; those stay on the gateway.
+
+**Corrects R-0009.** Its "Rate limit" note is still right that this door has no rate limiter, and that `gateway/` goes in front if real traffic appears. It no longer means the door is unbounded.
+
+**The loopback door is not capped.** SettlementOS reads the replica through it and that traffic was not measured. It keeps the 60 s per-forward timeout.
+
+**Do not change one number alone.** 40 s stays above the origin's 30 s, otherwise this door frees a slot while the origin is still working. 100 is a floor, because `gateway/status.html` sends exactly 100. The cap is per process, so a second instance or a deploy overlap doubles it. Do not raise it without raising the origin's.
+
+**Known gap.** A mixed batch is sent one item at a time and the origin starts a new 30 s for each. An item sent late in the 40 s can still be running at the origin after this door has answered and freed its slot. In a scaled run with fakes, a cap of 4 peaked at 8 calls at the origin for mixed batches and 4 for single calls.
+
+One client can still take all four slots. Tip reads then return 503 and the explorer falls back to the replica. Method cost stays unweighted (R-0007).
+
+ForteL2 RPC-1 adds the origin limits after this merges. That order is a one-time exception to the "ForteL2 first" rule, set by D-0188.
+
+Next free R-id is **R-0043**.
