@@ -1235,6 +1235,7 @@ class DoorLimitTests(unittest.TestCase):
         self.assertEqual(64, mod.MAX_SLOT_WAITERS)
         self.assertEqual(5, mod.SLOT_WAIT_SECS)
         self.assertEqual(40, mod.REQUEST_DEADLINE_SECS)
+        self.assertEqual(30, mod.ORIGIN_DEADLINE_SECS)
         self.assertEqual(60, mod.LOOPBACK_FORWARD_TIMEOUT_SECS)
         self.assertEqual(100, mod.MAX_BATCH_ITEMS)
         self.assertEqual(15, mod.BODY_READ_DEADLINE_SECS)
@@ -1443,6 +1444,7 @@ class DoorLimitTests(unittest.TestCase):
             respond=respond,
             env={"L2_RPC_FILTER_MAX_INFLIGHT": "1"},
             REQUEST_DEADLINE_SECS=0.3,
+            ORIGIN_DEADLINE_SECS=0.0,
         )
         for kind, want in (
             ("success", 200),
@@ -1476,6 +1478,7 @@ class DoorLimitTests(unittest.TestCase):
             remote=True,
             respond=lambda _h, item: time.sleep(delays.get(item["id"], 0)),
             REQUEST_DEADLINE_SECS=1.1,
+            ORIGIN_DEADLINE_SECS=0.2,
         )
         batch = [
             self._call(0, "admin_peers"),
@@ -1504,6 +1507,74 @@ class DoorLimitTests(unittest.TestCase):
             self.assertEqual(-32601, parsed[i]["error"]["code"])
         self.assertEqual([1, 2, 3], [item["id"] for item in up.seen])
         self._assert_all_slots_free(mod)
+
+    def _clocked_door(self, remote, item_secs):
+        """A door on a fake clock that each upstream call moves by item_secs."""
+        import types
+
+        clock = [1000.0]
+
+        def respond(_handler, item):
+            clock[0] += item_secs.get(item["id"], 0.0)
+
+        mod, up, port = self._door(remote=remote, respond=respond)
+        mod.time = types.SimpleNamespace(monotonic=lambda: clock[0])
+        return mod, up, port
+
+    def test_mixed_batch_sends_nothing_with_under_30_s_left(self):
+        batch = [
+            self._call(1),
+            self._call(0, "admin_peers"),
+            self._call(2),
+            self._call(3),
+            {"jsonrpc": "2.0", "method": "eth_call", "params": []},
+            self._call(4),
+        ]
+        stopped = {"code": -32000, "message": "not executed: request deadline exceeded"}
+        # Item 1 leaves 34 s of the 40 s. Item 2 decides what item 3 sees.
+        for item_two, want_sent in ((4.0, [1, 2, 3, 4]), (4.25, [1, 2])):
+            with self.subTest(left_before_item_three=34 - item_two):
+                mod, up, port = self._clocked_door(True, {1: 6.0, 2: item_two})
+                status, _headers, parsed = self._http(port, batch)
+                self.assertEqual(want_sent, [item["id"] for item in up.seen])
+                self.assertEqual([1, 0, 2, 3, 4], [item["id"] for item in parsed])
+                self.assertEqual("r1", parsed[0]["result"])
+                self.assertEqual(-32601, parsed[1]["error"]["code"])
+                self.assertEqual("r2", parsed[2]["result"])
+                if want_sent == [1, 2]:
+                    self.assertEqual(502, status)
+                    self.assertEqual([stopped] * 2, [i["error"] for i in parsed[3:]])
+                else:
+                    self.assertEqual(200, status)
+                    self.assertEqual(["r3", "r4"], [i["result"] for i in parsed[3:]])
+                self._assert_all_slots_free(mod)
+
+    def test_loopback_mixed_batch_has_no_send_cutoff(self):
+        _mod, up, port = self._clocked_door(False, {1: 35.0, 2: 35.0})
+        batch = [self._call(0, "nope")] + [self._call(i) for i in (1, 2, 3)]
+        status, _headers, parsed = self._http(port, batch)
+        self.assertEqual(200, status)
+        self.assertEqual(["r1", "r2", "r3"], [item["result"] for item in parsed[1:]])
+        self.assertEqual([1, 2, 3], [item["id"] for item in up.seen])
+
+    def test_mixed_batches_never_exceed_the_cap_at_the_origin(self):
+        """The origin keeps working after this door gives up on an item."""
+        import time
+
+        # 1/20 scale: 40 s -> 2.0 and 30 s -> 1.5. Item 2 starts at about 12 s
+        # and would run to 41 s, past the end of this door's slot.
+        secs = {1: 0.6, 2: 1.45}
+        mod, up, port = self._door(
+            remote=True,
+            respond=lambda _h, item: time.sleep(secs[item["id"]]),
+            SLOT_WAIT_SECS=10.0,
+            REQUEST_DEADLINE_SECS=2.0,
+            ORIGIN_DEADLINE_SECS=1.5,
+        )
+        batch = [self._call(0, "nope"), self._call(1), self._call(2)]
+        self._parallel(12, lambda _i: self._http(port, batch))
+        self.assertEqual(mod.DEFAULT_MAX_INFLIGHT, up.peak)
+        self.assertEqual({1}, {item["id"] for item in up.seen})
 
     def test_slot_wait_does_not_count_against_the_deadline(self):
         import time

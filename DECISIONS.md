@@ -1472,6 +1472,7 @@ Next free R-id is **R-0042**.
 | POSTs with forwarded work in flight | 4 (`L2_RPC_FILTER_MAX_INFLIGHT`) | remote upstream only |
 | Wait for a slot, then HTTP 503 + `Retry-After: 1` | 5 s, at most 64 waiting | remote upstream only |
 | Forwarded work per POST | 40 s total | remote upstream only |
+| Sending another item of a mixed batch | only with at least 30 s of the 40 s left | remote upstream only |
 | Batch items | 100 | both |
 | Reading a request body | 15 s total, then close | both |
 | Idle connection | 120 s | both |
@@ -1484,7 +1485,9 @@ Next free R-id is **R-0042**.
 
 **Do not change one number alone.** 40 s stays above the origin's 30 s, otherwise this door frees a slot while the origin is still working. 100 is a floor, because `gateway/status.html` sends exactly 100. The cap is per process, so a second instance or a deploy overlap doubles it. Do not raise it without raising the origin's.
 
-**Known gap.** A mixed batch is sent one item at a time and the origin starts a new 30 s for each. An item sent late in the 40 s can still be running at the origin after this door has answered and freed its slot. In a scaled run with fakes, a cap of 4 peaked at 8 calls at the origin for mixed batches and 4 for single calls.
+**A mixed batch stops sending once less than 30 s is left** (operator decision, 2026-12-30). A mixed batch is sent one item at a time and the origin starts a new 30 s for each. A late item could therefore still be running at the origin after this door had answered and freed its slot. In a scaled run with fakes, a cap of 4 peaked at 8 calls at the origin without this rule and 4 with it. Results already received are kept; unsent items get `-32000` `not executed: request deadline exceeded`. The cost is that a mixed batch still running after 10 s is cut short. Single calls and all-allowed batches are one forward, so the rule does not affect them. The two numbers move together: this one must not be lower than the origin's deadline.
+
+**Remaining edge.** The origin's own wait for a slot (up to 5 s) does not count against its 30 s. If all 12 origin slots are busy, an item sent with just over 30 s left could still outlast this door's slot by up to about 5 s.
 
 One client can still take all four slots. Tip reads then return 503 and the explorer falls back to the replica. Method cost stays unweighted (R-0007).
 

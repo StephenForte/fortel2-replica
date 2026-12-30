@@ -282,7 +282,7 @@ curl -s https://fortel2-sequencer-rpc.onrender.com -H 'content-type: application
 
 Expect `{"ok":true,...}`, `result: "0x354"`, and `-32601 method not allowed` on the write. Tip reads should match the sequencer, not the replica head.
 
-**Rate limit.** No rate limiter in-process (R-0003). Render platform DDoS only until a `gateway/` nginx is put in front. The filter does bound work (R-0042): 4 requests in flight, then HTTP 503 with `Retry-After: 1` after a 5 s wait; 40 s of forwarded work per request; 100 items per batch; 15 s to send a body. The sequencer sleep window is **23:45–00:15** `America/Los_Angeles` — this door 502s/403s then; the explorer falls back to the replica.
+**Rate limit.** No rate limiter in-process (R-0003). Render platform DDoS only until a `gateway/` nginx is put in front. The filter does bound work (R-0042): 4 requests in flight, then HTTP 503 with `Retry-After: 1` after a 5 s wait; 40 s of forwarded work per request; no new item of a mixed batch (one with a denied call or a notification in it) once less than 30 s of that is left, because the origin starts a new 30 s for each item and a late one could outlive this door's slot; 100 items per batch; 15 s to send a body. The sequencer sleep window is **23:45–00:15** `America/Los_Angeles` — this door 502s/403s then; the explorer falls back to the replica.
 
 ## Render
 

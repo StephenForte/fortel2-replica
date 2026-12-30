@@ -25,7 +25,9 @@ MR-2 adaptations in this repo (keep in sync when pulling fixes from ForteL2):
     loopback upstream (the replica) rejects it with -32601
   - R-0042 / ForteL2 D-0188 limits. Remote upstream only: an in-flight cap and
     a total deadline per POST. Both doors: a batch cap, a total body-read
-    deadline, and an idle timeout. The loopback door is deliberately uncapped
+    deadline, and an idle timeout. The loopback door is deliberately uncapped.
+    A mixed batch to a remote upstream stops sending once less than the
+    origin's own deadline is left
 
 Fixes for the filter logic must be applied in BOTH repos (ForteL2 first, then here).
 
@@ -170,13 +172,17 @@ UPSTREAM_READ_CHUNK = 65_536
 DOWNSTREAM_READ_CHUNK = 65_536
 DOWNSTREAM_WRITE_CHUNK = 65_536
 
-# R-0042 / ForteL2 D-0188. The first four apply only to a remote upstream.
+# R-0042 / ForteL2 D-0188. The first five apply only to a remote upstream.
 DEFAULT_MAX_INFLIGHT = 4
 MAX_SLOT_WAITERS = 64
 SLOT_WAIT_SECS = 5.0
-# Must stay above the origin filter's 30 s: giving up first frees a slot here
-# while the origin is still working on the request.
+# Must stay above ORIGIN_DEADLINE_SECS: giving up first frees a slot here while
+# the origin is still working on the request.
 REQUEST_DEADLINE_SECS = 40.0
+# The origin filter's own deadline (ForteL2 RPC-1). It restarts for every item
+# of a mixed batch, so an item sent with less than this left could outlive our
+# slot.
+ORIGIN_DEADLINE_SECS = 30.0
 # Loopback upstream: urllib's per-operation timeout, not a total.
 LOOPBACK_FORWARD_TIMEOUT_SECS = 60.0
 # A floor, not a tunable: gateway/status.html sends batches of exactly 100.
@@ -917,18 +923,23 @@ def _assemble_batch(
     Forward allowed calls one-by-one; synthesise errors for the rest.
     Preserve request order among Response objects; omit notifications entirely.
     After one forward times out, the remaining allowed calls are not sent.
+    Nor are they once less than ORIGIN_DEADLINE_SECS is left before deadline.
     """
     out: list[Any] = []
     http_status = 200
     assembled = 0
-    timed_out = False
+    stop_sending = False
     for item, reject in zip(items, rejects):
         if reject is OMIT_RESPONSE:
             continue
         if reject is None and (
-            timed_out or (deadline is not None and time.monotonic() >= deadline)
+            stop_sending
+            or (
+                deadline is not None
+                and deadline - time.monotonic() < ORIGIN_DEADLINE_SECS
+            )
         ):
-            timed_out = True
+            stop_sending = True
             http_status = 502 if http_status == 200 else http_status
             reject = reject_response(
                 _request_id(item),
@@ -947,7 +958,7 @@ def _assemble_batch(
                 json.dumps(item).encode(), "application/json", deadline
             )
         except UpstreamTimeout:
-            timed_out = True
+            stop_sending = True
             err = reject_response(
                 _request_id(item), "upstream timeout", JSONRPC_SERVER_ERROR
             )
