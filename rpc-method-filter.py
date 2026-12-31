@@ -62,6 +62,8 @@ Env:
 
 from __future__ import annotations
 
+import http.client
+import io
 import json
 import os
 import re
@@ -171,6 +173,7 @@ MAX_RESPONSE_BYTES = 8 * MAX_BODY_BYTES  # 8 MiB
 UPSTREAM_READ_CHUNK = 65_536
 DOWNSTREAM_READ_CHUNK = 65_536
 DOWNSTREAM_WRITE_CHUNK = 65_536
+TLS_RECORD_BYTES = 16_384
 
 # R-0042 / ForteL2 D-0188. The first five apply only to a remote upstream.
 DEFAULT_MAX_INFLIGHT = 4
@@ -593,6 +596,109 @@ def read_http_body(headers, rfile, max_bytes: int = MAX_BODY_BYTES) -> bytes:
 STATE: Optional["FilterState"] = None
 
 
+# urllib's timeout restarts on every socket operation: each address tried, the
+# TLS handshake, each send, each recv of the headers or body. The classes below
+# give each operation only the time left, so a forward as a whole ends at its
+# deadline. They act only on a Request that carries a ``deadline``.
+
+
+def _time_left(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise socket.timeout("timed out")
+    return remaining
+
+
+class _DeadlineRaw(io.RawIOBase):
+    """Response stream that re-arms the socket timeout before every recv."""
+
+    def __init__(self, raw: Any, sock: Any, deadline: float) -> None:
+        super().__init__()
+        self._raw = raw
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> Any:
+        self._sock.settimeout(_time_left(self._deadline))
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        self._raw.close()
+        super().close()
+
+
+def _bound_connection(conn: Any, deadline: float) -> Any:
+    """Make every socket operation of one http.client connection obey deadline."""
+
+    def connect(address: Any, _timeout: Any = None, source: Any = None) -> Any:
+        # Name lookup has no timeout in Python; it is only noticed afterwards.
+        host, port = address
+        last: Optional[OSError] = None
+        for info in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
+            try:
+                sock = socket.create_connection(
+                    info[4][:2], _time_left(deadline), source
+                )
+            except OSError as exc:
+                last = exc
+                continue
+            # The TLS handshake inherits this timeout and treats it as a total.
+            sock.settimeout(_time_left(deadline))
+            return sock
+        raise last or OSError(f"no address found for {host!r}")
+
+    def send(data: Any) -> None:
+        if conn.sock is None:
+            conn.connect()
+        view = memoryview(data)
+        # One TLS record per step: SSLSocket.sendall restarts its timeout for
+        # each record.
+        for start in range(0, len(view), TLS_RECORD_BYTES):
+            conn.sock.settimeout(_time_left(deadline))
+            conn.sock.sendall(view[start : start + TLS_RECORD_BYTES])
+
+    def response(sock: Any, *args: Any, **kwargs: Any) -> Any:
+        resp = http.client.HTTPResponse(sock, *args, **kwargs)
+        resp.fp = io.BufferedReader(_DeadlineRaw(resp.fp.detach(), sock, deadline))
+        return resp
+
+    conn._create_connection = connect
+    conn.send = send
+    conn.response_class = response
+    return conn
+
+
+class _DeadlineMixin:
+    def do_open(self, http_class: Any, req: Any, **kwargs: Any) -> Any:
+        deadline = getattr(req, "deadline", None)
+        if deadline is None:
+            return super().do_open(http_class, req, **kwargs)  # type: ignore[misc]
+
+        def bounded(host: str, **conn_kwargs: Any) -> Any:
+            return _bound_connection(http_class(host, **conn_kwargs), deadline)
+
+        return super().do_open(bounded, req, **kwargs)  # type: ignore[misc]
+
+
+class _DeadlineHTTPHandler(_DeadlineMixin, urllib.request.HTTPHandler):
+    pass
+
+
+class _DeadlineHTTPSHandler(_DeadlineMixin, urllib.request.HTTPSHandler):
+    pass
+
+
+class _DeadlineRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, *args: Any) -> Any:
+        new = super().redirect_request(req, *args)
+        if new is not None and hasattr(req, "deadline"):
+            new.deadline = req.deadline
+        return new
+
+
 def max_inflight_from_env() -> int:
     raw = _env("L2_RPC_FILTER_MAX_INFLIGHT", str(DEFAULT_MAX_INFLIGHT))
     if not re.fullmatch(r"[0-9]+", raw) or int(raw) < 1:
@@ -620,6 +726,14 @@ class FilterState:
         self.gate: Optional[InflightGate] = (
             InflightGate(max_inflight_from_env()) if self.remote else None
         )
+        if self.remote:
+            urllib.request.install_opener(
+                urllib.request.build_opener(
+                    _DeadlineHTTPHandler,
+                    _DeadlineHTTPSHandler,
+                    _DeadlineRedirectHandler,
+                )
+            )
 
 
 def _declared_content_length(headers: Any) -> Optional[int]:
@@ -637,22 +751,7 @@ def _declared_content_length(headers: Any) -> Optional[int]:
     return length
 
 
-def _upstream_socket(resp: Any) -> Any:
-    """Socket under an HTTPResponse or HTTPError, or None if not reachable."""
-    fp = getattr(resp, "fp", None)
-    while fp is not None:
-        sock = getattr(getattr(fp, "raw", None), "_sock", None)
-        if sock is not None:
-            return sock
-        fp = getattr(fp, "fp", None)
-    return None
-
-
-def read_upstream_bounded(
-    resp: Any,
-    max_bytes: int = MAX_RESPONSE_BYTES,
-    deadline: Optional[float] = None,
-) -> bytes:
+def read_upstream_bounded(resp: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
     """Read an upstream body with a hard byte budget.
 
     Streams in chunks instead of resp.read() so a huge reply cannot be
@@ -663,34 +762,17 @@ def read_upstream_bounded(
     HTTPResponse.read(n) returns b"" on premature EOF and does not raise
     IncompleteRead. If Content-Length was declared, require that many bytes
     before accepting EOF.
-
-    With a deadline (time.monotonic() value), each step does at most one recv
-    with the socket timeout set to the time left, so a trickling upstream
-    cannot stretch the total.
     """
     declared = _declared_content_length(getattr(resp, "headers", None))
     if declared is not None and declared > max_bytes:
         raise UpstreamBodyTooLarge(
             f"upstream response exceeds max {max_bytes} bytes"
         )
-    read = resp.read
-    sock = None
-    if deadline is not None:
-        read = getattr(resp, "read1", resp.read)
-        sock = _upstream_socket(resp)
     chunks: list[bytes] = []
     total = 0
-    # Stop at the declared length: older HTTPResponse.read1 does not track it
-    # and would block for bytes that are not coming.
-    while declared is None or total != declared:
+    while True:
         want = min(UPSTREAM_READ_CHUNK, max_bytes + 1 - total)
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise UpstreamTimeout("upstream timeout")
-            if sock is not None:
-                sock.settimeout(remaining)
-        chunk = read(want)
+        chunk = resp.read(want)
         if not chunk:
             break
         if isinstance(chunk, str):
@@ -773,15 +855,16 @@ def _forward_once(
         timeout = deadline - time.monotonic()
         if timeout <= 0:
             raise UpstreamTimeout("upstream timeout")
+        req.deadline = deadline
     try:
         # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = read_upstream_bounded(resp, MAX_RESPONSE_BYTES, deadline)
+            payload = read_upstream_bounded(resp, MAX_RESPONSE_BYTES)
             ctype = resp.headers.get("Content-Type", "application/json")
             return resp.status, payload, ctype
     except urllib.error.HTTPError as err:
         try:
-            payload = read_upstream_bounded(err, MAX_RESPONSE_BYTES, deadline)
+            payload = read_upstream_bounded(err, MAX_RESPONSE_BYTES)
             ctype = err.headers.get("Content-Type", "application/json")
             return err.code, payload, ctype
         finally:
