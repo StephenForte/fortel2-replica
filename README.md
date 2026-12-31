@@ -263,6 +263,7 @@ Env (R-0009). Paste into **Environment**. Copy `CF_ACCESS_*` from SettlementOS �
 | `L2_RPC_FILTER_REMOTE_UPSTREAM_HOSTS` | `fortel2-write.ente.ltd` | exact-hostname allowlist; unset keeps the replica loopback-only |
 | `CF_ACCESS_CLIENT_ID` | from SettlementOS | Cloudflare Access service token id |
 | `CF_ACCESS_CLIENT_SECRET` | from SettlementOS | Cloudflare Access service token secret |
+| `L2_RPC_FILTER_MAX_INFLIGHT` | unset (default `4`) | requests with forwarded work in flight at once; integer ≥ 1. Do not raise it, or run a second instance, without raising the origin filter's cap (R-0042) |
 
 SettlementOS **writes** stay on `fortel2-write.ente.ltd` + Access. SettlementOS **reads** stay on `http://fortel2-replica-reth:10000`. The explorer is `https://fortel2-sequencer-rpc.onrender.com` (never the replica) and puts that public URL **first**, with `https://fortel2-replica-rpc.onrender.com` second (fallback when the sequencer is in its overnight window).
 
@@ -281,7 +282,7 @@ curl -s https://fortel2-sequencer-rpc.onrender.com -H 'content-type: application
 
 Expect `{"ok":true,...}`, `result: "0x354"`, and `-32601 method not allowed` on the write. Tip reads should match the sequencer, not the replica head.
 
-**Rate limit.** None in-process (R-0003). Render platform DDoS only until a `gateway/` nginx is put in front. The sequencer sleep window is **23:45–00:15** `America/Los_Angeles` — this door 502s/403s then; the explorer falls back to the replica.
+**Rate limit.** No rate limiter in-process (R-0003). Render platform DDoS only until a `gateway/` nginx is put in front. The filter does bound work (R-0042): 4 requests in flight, then HTTP 503 with `Retry-After: 1` after a 5 s wait; 40 s of forwarded work per request; no new item of a mixed batch (one with a denied call or a notification in it) once less than 30 s of that is left, because the origin starts a new 30 s for each item and a late one could outlive this door's slot; 100 items per batch; 15 s to send a body. The sequencer sleep window is **23:45–00:15** `America/Los_Angeles` — this door 502s/403s then; the explorer falls back to the replica.
 
 ## Render
 

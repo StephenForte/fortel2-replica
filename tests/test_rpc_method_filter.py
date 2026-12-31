@@ -1018,5 +1018,846 @@ class UpstreamResponseCapTests(unittest.TestCase):
             mod.read_upstream_bounded(_Resp(), mod.MAX_RESPONSE_BYTES)
 
 
+class _FakeUpstream:
+    """Fake origin/EL that records what reached it and how much overlapped.
+
+    ``respond(handler, parsed)`` may block or write its own reply; returning
+    True means it already replied.
+    """
+
+    def __init__(self, respond=None) -> None:
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.lock = threading.Lock()
+        self.seen: list = []
+        self.headers: list = []
+        self.active = 0
+        self.peak = 0
+        outer = self
+
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                parsed = json.loads(self.rfile.read(n).decode())
+                with outer.lock:
+                    outer.seen.append(parsed)
+                    outer.headers.append(dict(self.headers.items()))
+                    outer.active += 1
+                    outer.peak = max(outer.peak, outer.active)
+                try:
+                    done = respond(self, parsed) if respond else False
+                finally:
+                    # Before the reply: the filter may send its next forward
+                    # as soon as it has the bytes.
+                    with outer.lock:
+                        outer.active -= 1
+                if done:
+                    return
+                try:
+                    outer.reply(self, parsed)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
+        class Server(ThreadingHTTPServer):
+            request_queue_size = 256
+
+        self.server = Server(("127.0.0.1", 0), Upstream)
+        threading.Thread(
+            target=self.server.serve_forever, args=(0.01,), daemon=True
+        ).start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    @staticmethod
+    def result(item: dict) -> dict:
+        return {"jsonrpc": "2.0", "id": item["id"], "result": f"r{item['id']}"}
+
+    def reply(self, handler, parsed) -> None:
+        if isinstance(parsed, list):
+            out: object = [self.result(item) for item in parsed]
+        else:
+            out = self.result(parsed)
+        self.send(handler, 200, json.dumps(out).encode())
+
+    @staticmethod
+    def send(handler, status: int, payload: bytes) -> None:
+        handler.send_response(status)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(payload)))
+        handler.end_headers()
+        handler.wfile.write(payload)
+
+    def count(self) -> int:
+        with self.lock:
+            return len(self.seen)
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class DoorLimitTests(unittest.TestCase):
+    """R-0042: bounds on the work one door can put on its upstream.
+
+    The remote door is a real FilterState built from the sequencer-read env,
+    then pointed at a loopback fake. Nothing leaves this machine.
+    """
+
+    ID = "test-access-id"
+    SECRET = "test-access-secret"
+
+    def _door(self, *, remote, respond=None, env=None, **limits):
+        import importlib.util
+        import os
+        import threading
+        from http.server import ThreadingHTTPServer
+        from unittest.mock import patch
+
+        spec = importlib.util.spec_from_file_location("rpc_method_filter_lim", FILTER)
+        mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+        for name, value in limits.items():
+            self.assertTrue(hasattr(mod, name), name)
+            setattr(mod, name, value)
+        up = _FakeUpstream(respond)
+        self.addCleanup(up.close)
+        base = {"L2_RPC_FILTER_UPSTREAM": up.url}
+        if remote:
+            base = {
+                "L2_RPC_FILTER_UPSTREAM": "https://fortel2-write.ente.ltd",
+                "L2_RPC_FILTER_REMOTE_UPSTREAM_HOSTS": "fortel2-write.ente.ltd",
+                "CF_ACCESS_CLIENT_ID": self.ID,
+                "CF_ACCESS_CLIENT_SECRET": self.SECRET,
+            }
+        base.update(env or {})
+        clean = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("L2_RPC_FILTER_", "CF_ACCESS_"))
+        }
+        with patch.dict(os.environ, {**clean, **base}, clear=True):
+            mod.STATE = mod.FilterState()
+        self.assertIs(remote, mod.STATE.remote)
+        mod.STATE.upstream = up.url
+        self.log: list = []
+        mod.Handler.log_message = lambda _h, fmt, *args: self.log.append(fmt % args)
+
+        class Server(ThreadingHTTPServer):
+            request_queue_size = 256
+
+            def handle_error(self, *_args) -> None:
+                return
+
+        filt = Server(("127.0.0.1", 0), mod.Handler)
+        threading.Thread(
+            target=filt.serve_forever, args=(0.01,), daemon=True
+        ).start()
+        self.addCleanup(filt.server_close)
+        self.addCleanup(filt.shutdown)
+        return mod, up, filt.server_address[1]
+
+    @staticmethod
+    def _call(req_id, method="eth_blockNumber") -> dict:
+        return {"jsonrpc": "2.0", "id": req_id, "method": method, "params": []}
+
+    def _http(self, port, body=None, verb="POST", timeout=15):
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        try:
+            data = None if body is None else json.dumps(body).encode()
+            conn.request(verb, "/", data, {"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, resp.headers, json.loads(raw) if raw else None
+        finally:
+            conn.close()
+
+    def _raw(self, port, payload: bytes, rcvbuf=None):
+        import socket
+
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        if rcvbuf:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+        sock.settimeout(15)
+        sock.connect(("127.0.0.1", port))
+        sock.sendall(
+            b"POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(payload)}\r\n\r\n".encode()
+            + payload
+        )
+        return sock
+
+    def _parallel(self, count, fn):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            return list(pool.map(fn, range(count)))
+
+    def _until(self, predicate, message, timeout=10.0):
+        import time
+
+        end = time.monotonic() + timeout
+        while not predicate():
+            if time.monotonic() > end:
+                self.fail(message)
+            time.sleep(0.005)
+
+    def _fill(self, up, port, count, hold):
+        """Occupy ``count`` slots with calls the fake holds until ``hold``."""
+        import threading
+
+        for i in range(count):
+            thread = threading.Thread(
+                target=self._http, args=(port, self._call(1000 + i)), daemon=True
+            )
+            thread.start()
+            self.addCleanup(thread.join, 10)
+        self.addCleanup(hold.set)
+        self._until(lambda: up.count() == count, "slots were not filled")
+
+    def _assert_all_slots_free(self, mod):
+        self._until(
+            lambda: mod.STATE.gate._active == 0 and mod.STATE.gate._waiting == 0,
+            "a slot leaked",
+        )
+
+    # --- the numbers -----------------------------------------------------
+
+    def test_limits_match_the_decision(self):
+        mod, _up, _port = self._door(remote=True)
+        self.assertEqual(4, mod.STATE.gate.limit)
+        self.assertEqual(64, mod.MAX_SLOT_WAITERS)
+        self.assertEqual(5, mod.SLOT_WAIT_SECS)
+        self.assertEqual(40, mod.REQUEST_DEADLINE_SECS)
+        self.assertEqual(30, mod.ORIGIN_DEADLINE_SECS)
+        self.assertEqual(60, mod.LOOPBACK_FORWARD_TIMEOUT_SECS)
+        self.assertEqual(100, mod.MAX_BATCH_ITEMS)
+        self.assertEqual(15, mod.BODY_READ_DEADLINE_SECS)
+        self.assertEqual(120, mod.Handler.timeout)
+
+    def test_bad_max_inflight_is_rejected_at_startup(self):
+        for bad in ("0", "-1", "4.5", "four", "1_0", "\u0664", ""):
+            with self.subTest(value=bad), self.assertRaises(SystemExit) as ctx:
+                self._door(remote=True, env={"L2_RPC_FILTER_MAX_INFLIGHT": bad})
+            self.assertIn("L2_RPC_FILTER_MAX_INFLIGHT", str(ctx.exception))
+        mod, _up, _port = self._door(
+            remote=True, env={"L2_RPC_FILTER_MAX_INFLIGHT": "7"}
+        )
+        self.assertEqual(7, mod.STATE.gate.limit)
+
+    # --- in-flight cap ---------------------------------------------------
+
+    def test_remote_peak_concurrency_never_exceeds_the_cap(self):
+        import time
+
+        mod, up, port = self._door(
+            remote=True, respond=lambda *_a: time.sleep(0.03)
+        )
+        replies = self._parallel(24, lambda i: self._http(port, self._call(i)))
+        self.assertEqual([200] * 24, [r[0] for r in replies])
+        self.assertEqual(list(range(24)), [r[2]["id"] for r in replies])
+        self.assertEqual(24, up.count())
+        self.assertEqual(mod.DEFAULT_MAX_INFLIGHT, up.peak)
+        self._assert_all_slots_free(mod)
+
+    def test_remote_mixed_batch_uses_one_slot_and_never_overlaps_itself(self):
+        mod, up, port = self._door(remote=True)
+        acquired: list = []
+        original = mod.STATE.gate.acquire
+        mod.STATE.gate.acquire = lambda: acquired.append(1) or original()
+        batch = [self._call(0, "admin_peers")] + [self._call(i) for i in range(1, 100)]
+        status, _headers, parsed = self._http(port, batch)
+        self.assertEqual(200, status)
+        self.assertEqual(list(range(100)), [item["id"] for item in parsed])
+        self.assertEqual(-32601, parsed[0]["error"]["code"])
+        self.assertEqual(list(range(1, 100)), [item["id"] for item in up.seen])
+        self.assertEqual(1, up.peak)
+        self.assertEqual(1, len(acquired))
+        self._assert_all_slots_free(mod)
+
+    def test_loopback_door_is_not_capped(self):
+        import threading
+
+        count = 12
+        everyone = threading.Barrier(count)
+        mod, up, port = self._door(
+            remote=False,
+            respond=lambda *_a: everyone.wait(timeout=5) and False,
+            env={"L2_RPC_FILTER_MAX_INFLIGHT": "1"},
+            SLOT_WAIT_SECS=0.2,
+        )
+        self.assertGreater(count, mod.DEFAULT_MAX_INFLIGHT)
+        self.assertIsNone(mod.STATE.gate)
+        replies = self._parallel(count, lambda i: self._http(port, self._call(i)))
+        self.assertEqual([200] * count, [r[0] for r in replies])
+        self.assertEqual(count, up.peak)
+
+    def test_local_answers_need_no_slot(self):
+        import threading
+
+        hold = threading.Event()
+        mod, up, port = self._door(
+            remote=True,
+            respond=lambda *_a: hold.wait(10) and False,
+            SLOT_WAIT_SECS=30.0,
+        )
+        self._fill(up, port, mod.DEFAULT_MAX_INFLIGHT, hold)
+        notification = {"jsonrpc": "2.0", "method": "eth_getLogs", "params": [{}]}
+        denied = self._call(1, "eth_sendRawTransaction")
+        # A queued request would hit this client timeout, not the 30 s wait.
+        for verb, body, want in (
+            ("GET", None, 200),
+            ("HEAD", None, 200),
+            ("OPTIONS", None, 204),
+            ("POST", denied, 200),
+            ("POST", notification, 200),
+            ("POST", [denied, notification], 200),
+            ("POST", [], 200),
+            ("POST", [self._call(i) for i in range(101)], 200),
+        ):
+            with self.subTest(verb=verb, body=str(body)[:60]):
+                status, headers, _parsed = self._http(port, body, verb, timeout=3)
+                self.assertEqual(want, status)
+                self.assertEqual("*", headers["Access-Control-Allow-Origin"])
+        self.assertEqual(mod.DEFAULT_MAX_INFLIGHT, up.count())
+
+    def test_busy_reply_has_cors_and_forwards_nothing(self):
+        import threading
+
+        hold = threading.Event()
+        mod, up, port = self._door(
+            remote=True,
+            respond=lambda *_a: hold.wait(10) and False,
+            SLOT_WAIT_SECS=0.1,
+        )
+        self._fill(up, port, mod.DEFAULT_MAX_INFLIGHT, hold)
+        for body, want_id in (
+            (self._call(7), 7),
+            (self._call(8, "fortel2_versions"), 8),
+            ([self._call(1), self._call(2)], None),
+            ([self._call(1), self._call(2, "admin_peers")], None),
+        ):
+            with self.subTest(body=str(body)[:60]):
+                status, headers, parsed = self._http(port, body)
+                self.assertEqual(503, status)
+                self.assertEqual("1", headers["Retry-After"])
+                for name in ("Origin", "Methods", "Headers"):
+                    self.assertIn(f"Access-Control-Allow-{name}", headers)
+                self.assertEqual(want_id, parsed["id"])
+                self.assertEqual(-32000, parsed["error"]["code"])
+                self.assertEqual(
+                    "filter busy; request not forwarded", parsed["error"]["message"]
+                )
+        self.assertEqual(mod.DEFAULT_MAX_INFLIGHT, up.count())
+        hold.set()
+        self._assert_all_slots_free(mod)
+        self.assertEqual(200, self._http(port, self._call(9))[0])
+
+    def test_wait_queue_is_bounded_and_waiters_get_freed_slots(self):
+        import threading
+
+        hold = threading.Event()
+        mod, up, port = self._door(
+            remote=True,
+            respond=lambda *_a: hold.wait(10) and False,
+            env={"L2_RPC_FILTER_MAX_INFLIGHT": "1"},
+            SLOT_WAIT_SECS=10.0,
+            MAX_SLOT_WAITERS=2,
+        )
+        self._fill(up, port, 1, hold)
+        waiting: list = []
+        threads = [
+            threading.Thread(
+                target=lambda i=i: waiting.append(self._http(port, self._call(i))[0])
+            )
+            for i in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        self._until(lambda: mod.STATE.gate._waiting == 2, "queue did not fill")
+        # Full queue: refused at once instead of after the 10 s wait.
+        self.assertEqual(503, self._http(port, self._call(9), timeout=3)[0])
+        self.assertEqual(1, up.count())
+        hold.set()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual([200, 200], waiting)
+        self.assertEqual(1, up.peak)
+        self._assert_all_slots_free(mod)
+
+    def test_client_that_never_reads_does_not_hold_a_slot(self):
+        big = b'{"jsonrpc":"2.0","id":1,"result":"' + b"a" * (7 << 20) + b'"}'
+
+        def respond(handler, parsed):
+            if parsed["id"] == 1:
+                _FakeUpstream.send(handler, 200, big)
+                return True
+            return False
+
+        mod, up, port = self._door(
+            remote=True,
+            respond=respond,
+            env={"L2_RPC_FILTER_MAX_INFLIGHT": "1"},
+            SLOT_WAIT_SECS=1.0,
+        )
+        stalled = self._raw(port, json.dumps(self._call(1)).encode(), rcvbuf=4096)
+        # First bytes arrived, so the filter is now inside the response write.
+        self.assertEqual(b"HTTP/1.1 200", stalled.recv(12))
+        self.assertEqual(200, self._http(port, self._call(2))[0])
+        self.assertEqual(2, up.count())
+
+    def test_slots_return_after_every_outcome(self):
+        import threading
+
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+
+        def respond(handler, parsed):
+            kind = parsed["id"]
+            if kind == "http-error":
+                _FakeUpstream.send(handler, 500, b'{"boom":1}')
+            elif kind == "oversize":
+                handler.send_response(200)
+                handler.send_header("Content-Length", str((8 << 20) + 1))
+                handler.end_headers()
+            elif kind == "truncated":
+                handler.send_response(200)
+                handler.send_header("Content-Length", "50")
+                handler.end_headers()
+                handler.wfile.write(b"{")
+            elif kind == "dropped":
+                handler.close_connection = True
+            elif kind in ("timeout", "disconnect"):
+                hold.wait(0.6 if kind == "timeout" else 10)
+            else:
+                return False
+            return True
+
+        mod, up, port = self._door(
+            remote=True,
+            respond=respond,
+            env={"L2_RPC_FILTER_MAX_INFLIGHT": "1"},
+            REQUEST_DEADLINE_SECS=0.3,
+            ORIGIN_DEADLINE_SECS=0.0,
+        )
+        for kind, want in (
+            ("success", 200),
+            ("http-error", 500),
+            ("oversize", 502),
+            ("truncated", 502),
+            ("dropped", 502),
+            ("timeout", 502),
+        ):
+            for body in (self._call(kind), [self._call(kind), self._call(0, "nope")]):
+                with self.subTest(kind=kind, batch=isinstance(body, list)):
+                    self.assertEqual(want, self._http(port, body)[0])
+                    self._assert_all_slots_free(mod)
+        mod.REQUEST_DEADLINE_SECS = 10.0
+        before = up.count()
+        gone = self._raw(port, json.dumps(self._call("disconnect")).encode())
+        self._until(lambda: up.count() == before + 1, "never forwarded")
+        self.assertEqual(1, mod.STATE.gate._active)
+        gone.close()
+        hold.set()
+        self._assert_all_slots_free(mod)
+        self.assertEqual(200, self._http(port, self._call("success"))[0])
+
+    # --- request deadline ------------------------------------------------
+
+    def test_mixed_batch_deadline_keeps_results_and_never_sends_the_rest(self):
+        import time
+
+        delays = {1: 0.0, 2: 0.7, 3: 0.7}
+        mod, up, port = self._door(
+            remote=True,
+            respond=lambda _h, item: time.sleep(delays.get(item["id"], 0)),
+            REQUEST_DEADLINE_SECS=1.1,
+            ORIGIN_DEADLINE_SECS=0.2,
+        )
+        batch = [
+            self._call(0, "admin_peers"),
+            self._call(1),
+            self._call(2),
+            self._call(3),
+            self._call(4),
+            {"jsonrpc": "2.0", "method": "eth_call", "params": []},
+            self._call(5, "txpool_status"),
+            self._call(6),
+        ]
+        status, _headers, parsed = self._http(port, batch)
+        self.assertEqual(502, status)
+        self.assertEqual([0, 1, 2, 3, 4, 5, 6], [item["id"] for item in parsed])
+        self.assertEqual("r1", parsed[1]["result"])
+        self.assertEqual("r2", parsed[2]["result"])
+        self.assertEqual(
+            {"code": -32000, "message": "upstream timeout"}, parsed[3]["error"]
+        )
+        for i in (4, 6):
+            self.assertEqual(
+                {"code": -32000, "message": "not executed: request deadline exceeded"},
+                parsed[i]["error"],
+            )
+        for i in (0, 5):
+            self.assertEqual(-32601, parsed[i]["error"]["code"])
+        self.assertEqual([1, 2, 3], [item["id"] for item in up.seen])
+        self._assert_all_slots_free(mod)
+
+    def _clocked_door(self, remote, item_secs):
+        """A door on a fake clock that each upstream call moves by item_secs."""
+        import types
+
+        clock = [1000.0]
+
+        def respond(_handler, item):
+            clock[0] += item_secs.get(item["id"], 0.0)
+
+        mod, up, port = self._door(remote=remote, respond=respond)
+        mod.time = types.SimpleNamespace(monotonic=lambda: clock[0])
+        return mod, up, port
+
+    def test_mixed_batch_sends_nothing_with_under_30_s_left(self):
+        batch = [
+            self._call(1),
+            self._call(0, "admin_peers"),
+            self._call(2),
+            self._call(3),
+            {"jsonrpc": "2.0", "method": "eth_call", "params": []},
+            self._call(4),
+        ]
+        stopped = {"code": -32000, "message": "not executed: request deadline exceeded"}
+        # Item 1 leaves 34 s of the 40 s. Item 2 decides what item 3 sees.
+        for item_two, want_sent in ((4.0, [1, 2, 3, 4]), (4.25, [1, 2])):
+            with self.subTest(left_before_item_three=34 - item_two):
+                mod, up, port = self._clocked_door(True, {1: 6.0, 2: item_two})
+                status, _headers, parsed = self._http(port, batch)
+                self.assertEqual(want_sent, [item["id"] for item in up.seen])
+                self.assertEqual([1, 0, 2, 3, 4], [item["id"] for item in parsed])
+                self.assertEqual("r1", parsed[0]["result"])
+                self.assertEqual(-32601, parsed[1]["error"]["code"])
+                self.assertEqual("r2", parsed[2]["result"])
+                if want_sent == [1, 2]:
+                    self.assertEqual(502, status)
+                    self.assertEqual([stopped] * 2, [i["error"] for i in parsed[3:]])
+                else:
+                    self.assertEqual(200, status)
+                    self.assertEqual(["r3", "r4"], [i["result"] for i in parsed[3:]])
+                self._assert_all_slots_free(mod)
+
+    def test_loopback_mixed_batch_has_no_send_cutoff(self):
+        _mod, up, port = self._clocked_door(False, {1: 35.0, 2: 35.0})
+        batch = [self._call(0, "nope")] + [self._call(i) for i in (1, 2, 3)]
+        status, _headers, parsed = self._http(port, batch)
+        self.assertEqual(200, status)
+        self.assertEqual(["r1", "r2", "r3"], [item["result"] for item in parsed[1:]])
+        self.assertEqual([1, 2, 3], [item["id"] for item in up.seen])
+
+    def test_mixed_batches_never_exceed_the_cap_at_the_origin(self):
+        """The origin keeps working after this door gives up on an item."""
+        import time
+
+        # 1/20 scale: 40 s -> 2.0 and 30 s -> 1.5. Item 2 starts at about 12 s
+        # and would run to 41 s, past the end of this door's slot.
+        secs = {1: 0.6, 2: 1.45}
+        mod, up, port = self._door(
+            remote=True,
+            respond=lambda _h, item: time.sleep(secs[item["id"]]),
+            SLOT_WAIT_SECS=10.0,
+            REQUEST_DEADLINE_SECS=2.0,
+            ORIGIN_DEADLINE_SECS=1.5,
+        )
+        batch = [self._call(0, "nope"), self._call(1), self._call(2)]
+        self._parallel(12, lambda _i: self._http(port, batch))
+        self.assertEqual(mod.DEFAULT_MAX_INFLIGHT, up.peak)
+        self.assertEqual({1}, {item["id"] for item in up.seen})
+
+    def test_slot_wait_does_not_count_against_the_deadline(self):
+        import time
+
+        _mod, up, port = self._door(
+            remote=True,
+            respond=lambda *_a: time.sleep(0.6),
+            env={"L2_RPC_FILTER_MAX_INFLIGHT": "1"},
+            REQUEST_DEADLINE_SECS=1.0,
+        )
+        replies = self._parallel(3, lambda i: self._http(port, self._call(i)))
+        self.assertEqual([200, 200, 200], [r[0] for r in replies])
+        self.assertEqual(1, up.peak)
+
+    def test_trickling_upstream_cannot_outlast_the_deadline(self):
+        import time
+
+        def respond(handler, _parsed):
+            handler.send_response(200)
+            handler.send_header("Content-Length", "1000")
+            handler.end_headers()
+            try:
+                for _ in range(100):
+                    handler.wfile.write(b" ")
+                    time.sleep(0.05)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return True
+
+        _mod, up, port = self._door(
+            remote=True, respond=respond, REQUEST_DEADLINE_SECS=0.4
+        )
+        start = time.monotonic()
+        status, _headers, parsed = self._http(port, self._call(5))
+        self.assertLess(time.monotonic() - start, 2.0)
+        self.assertEqual(502, status)
+        self.assertEqual(5, parsed["id"])
+        self.assertEqual("upstream timeout", parsed["error"]["message"])
+        self.assertEqual(1, up.count())
+
+    def test_every_timeout_type_is_a_timeout_and_is_not_retried(self):
+        import socket
+        import urllib.error
+        from unittest.mock import patch
+
+        for remote in (True, False):
+            mod, _up, _port = self._door(remote=remote)
+            for exc in (
+                TimeoutError("timed out"),
+                socket.timeout("timed out"),
+                urllib.error.URLError(socket.timeout("timed out")),
+                urllib.error.URLError(TimeoutError("timed out")),
+            ):
+                with self.subTest(remote=remote, exc=repr(exc)), patch.object(
+                    mod.urllib.request, "urlopen", side_effect=exc
+                ) as opened:
+                    for body, want_id in (
+                        (self._call(3), 3),
+                        ([self._call(3), self._call(4)], None),
+                    ):
+                        opened.reset_mock()
+                        status, payload, _ctype = mod.handle_jsonrpc_body(
+                            json.dumps(body).encode(), "application/json"
+                        )
+                        self.assertEqual(502, status)
+                        self.assertEqual(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": want_id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": "upstream timeout",
+                                },
+                            },
+                            json.loads(payload),
+                        )
+                        self.assertEqual(1, opened.call_count)
+            with patch.object(
+                mod.urllib.request,
+                "urlopen",
+                side_effect=urllib.error.URLError(ConnectionRefusedError("refused")),
+            ), self.assertRaises(urllib.error.URLError):
+                mod.handle_jsonrpc_body(
+                    json.dumps(self._call(3)).encode(), "application/json"
+                )
+
+    def test_loopback_has_a_per_forward_timeout_and_no_request_deadline(self):
+        import time
+
+        _mod, up, port = self._door(
+            remote=False,
+            respond=lambda _h, item: time.sleep(2.0 if item["id"] == 9 else 0.3),
+            REQUEST_DEADLINE_SECS=0.1,
+            LOOPBACK_FORWARD_TIMEOUT_SECS=0.8,
+        )
+        denied = self._call(0, "nope")
+        status, _headers, parsed = self._http(
+            port, [denied] + [self._call(i) for i in (1, 2, 3, 4)]
+        )
+        self.assertEqual(200, status)
+        self.assertEqual(["r1", "r2", "r3", "r4"], [i["result"] for i in parsed[1:]])
+        up.seen.clear()
+        status, _headers, parsed = self._http(
+            port, [denied, self._call(1), self._call(9), self._call(2)]
+        )
+        self.assertEqual(502, status)
+        self.assertEqual("r1", parsed[1]["result"])
+        self.assertEqual("upstream timeout", parsed[2]["error"]["message"])
+        self.assertEqual(
+            "not executed: request deadline exceeded", parsed[3]["error"]["message"]
+        )
+        self.assertEqual([1, 9], [item["id"] for item in up.seen])
+
+    # --- batch cap -------------------------------------------------------
+
+    def test_batch_of_100_passes_and_101_forwards_nothing_on_both_doors(self):
+        for remote in (True, False):
+            with self.subTest(remote=remote):
+                _mod, up, port = self._door(remote=remote)
+                hundred = [self._call(i) for i in range(100)]
+                status, _headers, parsed = self._http(port, hundred)
+                self.assertEqual(200, status)
+                self.assertEqual(list(range(100)), [item["id"] for item in parsed])
+                self.assertEqual([hundred], up.seen)
+                up.seen.clear()
+                notification = {"jsonrpc": "2.0", "method": "eth_call", "params": []}
+                for extra in (self._call(100), self._call(100, "nope"), notification):
+                    status, headers, parsed = self._http(port, hundred + [extra])
+                    self.assertEqual(200, status)
+                    self.assertIn("Access-Control-Allow-Origin", headers)
+                    self.assertEqual(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32600,
+                                "message": "batch exceeds max 100 items",
+                            },
+                        },
+                        parsed,
+                    )
+                self.assertEqual([], up.seen)
+
+    # --- client socket limits --------------------------------------------
+
+    def _trickle(self, port, head: bytes, first: bytes, drip: bytes):
+        """Send ``drip`` one byte at a time; return (reply, seconds open)."""
+        import select
+        import socket
+        import time
+
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.addCleanup(sock.close)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        start = time.monotonic()
+        sock.sendall(b"POST / HTTP/1.1\r\nHost: x\r\n" + head + b"\r\n" + first)
+        for i in range(len(drip)):
+            sock.sendall(drip[i : i + 1])
+            if select.select([sock], [], [], 0.05)[0]:
+                break
+        else:
+            self.fail("the whole body was accepted one byte at a time")
+        data = b""
+        try:
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        except ConnectionResetError:
+            pass
+        return data, time.monotonic() - start
+
+    def test_trickled_body_is_cut_off_at_the_total_deadline(self):
+        chunked = b"Transfer-Encoding: chunked\r\n"
+        cases = {
+            "content-length": (b"Content-Length: 100\r\n", b"", b" " * 100),
+            "chunk-payload": (chunked, b"64\r\n", b" " * 100),
+            "chunk-size-line": (chunked, b"", b"0" * 100),
+            "chunk-trailers": (chunked, b"0\r\n", b"a:b\r\n" * 20),
+        }
+        for remote in (True, False):
+            mod, up, port = self._door(remote=remote, BODY_READ_DEADLINE_SECS=0.5)
+            for name, (head, first, drip) in cases.items():
+                with self.subTest(remote=remote, case=name):
+                    data, elapsed = self._trickle(port, head, first, drip)
+                    self.assertGreaterEqual(elapsed, 0.45)
+                    self.assertLess(elapsed, 2.0)
+                    self.assertIn(b" 400 ", data.split(b"\r\n", 1)[0])
+                    self.assertIn(b"Connection: close", data)
+                    self.assertIn(b"Access-Control-Allow-Origin: *", data)
+                    self.assertIn(b"body not received within 0.5 s", data)
+            self.assertEqual([], up.seen)
+
+    def test_body_deadline_does_not_leak_into_keep_alive(self):
+        import http.client
+        import time
+
+        mod, up, port = self._door(remote=True, BODY_READ_DEADLINE_SECS=0.2)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(conn.close)
+        socks = []
+        for i in range(2):
+            conn.request("POST", "/", json.dumps(self._call(i)).encode())
+            socks.append(conn.sock)
+            resp = conn.getresponse()
+            self.assertEqual(i, json.loads(resp.read())["id"])
+            time.sleep(0.5)
+        self.assertIsNotNone(socks[0])
+        self.assertIs(socks[0], socks[1])
+        self.assertEqual(2, up.count())
+
+    def test_idle_connection_is_closed(self):
+        import time
+
+        mod, _up, port = self._door(remote=False)
+        mod.Handler.timeout = 0.3
+        sock = self._raw(port, json.dumps(self._call(1)).encode())
+        start = time.monotonic()
+        data = b""
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        self.assertIn(b'"r1"', data)
+        self.assertGreaterEqual(time.monotonic() - start, 0.25)
+        self.assertLess(time.monotonic() - start, 3.0)
+
+    def test_idle_timeout_does_not_cut_off_a_slow_reader(self):
+        """Slower than the idle timeout in total, but always making progress."""
+        import time
+
+        size = 7 << 20
+        body = b'{"result":"' + b"a" * size + b'"}'
+
+        def respond(handler, _parsed):
+            _FakeUpstream.send(handler, 200, body)
+            return True
+
+        mod, _up, port = self._door(remote=False, respond=respond)
+        mod.Handler.timeout = 0.5
+        sock = self._raw(port, json.dumps(self._call(1)).encode(), rcvbuf=65536)
+        start = time.monotonic()
+        got = 0
+        while got < size:
+            chunk = sock.recv(131072)
+            if not chunk:
+                break
+            got += len(chunk)
+            time.sleep(0.01)
+        self.assertGreater(time.monotonic() - start, 0.5)
+        self.assertGreaterEqual(got, size)
+
+    # --- secrets ---------------------------------------------------------
+
+    def test_access_credentials_never_reach_a_client_or_the_log(self):
+        import io
+        from contextlib import redirect_stderr
+
+        # http.client refuses this header and quotes its value in the error.
+        broken = "sekret-front\nsekret-back"
+        mod, up, port = self._door(
+            remote=True, env={"CF_ACCESS_CLIENT_SECRET": broken}
+        )
+        err = io.StringIO()
+        with redirect_stderr(err):
+            status, _headers, parsed = self._http(port, self._call(1))
+            batch = self._http(port, [self._call(1), self._call(2, "nope")])
+        self.assertEqual(502, status)
+        self.assertEqual("filter error: ValueError", parsed["error"]["message"])
+        for text in (json.dumps(parsed), json.dumps(batch[2]), err.getvalue(), *self.log):
+            self.assertNotIn("sekret", text)
+            self.assertNotIn(self.ID, text)
+        self.assertEqual([], up.seen)
+        self._assert_all_slots_free(mod)
+
+        _mod, up, port = self._door(remote=True)
+        self.assertEqual(200, self._http(port, self._call(1))[0])
+        sent = {k.lower(): v for k, v in up.headers[0].items()}
+        self.assertEqual(self.ID, sent["cf-access-client-id"])
+        self.assertEqual(self.SECRET, sent["cf-access-client-secret"])
+
+
 if __name__ == "__main__":
     unittest.main()
