@@ -1726,6 +1726,16 @@ class DoorLimitTests(unittest.TestCase):
                         self.assertNotIn(marker, visible)
                 self._assert_all_slots_free(mod)
 
+    def test_redirect_refusal_covers_https(self):
+        """urllib calls a separate hook for HTTPS, which production uses."""
+        from types import SimpleNamespace
+
+        mod, _up, _port = self._door(remote=True)
+        response = SimpleNamespace(code=302, close=lambda: None)
+        for hook in ("http_response", "https_response"):
+            with self.subTest(hook=hook), self.assertRaises(mod.UpstreamRedirect):
+                getattr(mod._RemoteErrorProcessor(), hook)(None, response)
+
     def test_remote_redirect_batch_ids_and_first_failure(self):
         def respond(handler, parsed):
             if isinstance(parsed, list) or parsed["id"] == 2:
