@@ -1040,6 +1040,13 @@ class _FakeUpstream:
             def log_message(self, *_args) -> None:
                 return
 
+            def do_GET(self) -> None:
+                # urllib can turn a redirected POST into a GET.
+                with outer.lock:
+                    outer.seen.append(self.path)
+                    outer.headers.append(dict(self.headers.items()))
+                outer.send(self, 200, b'{"unexpected":"GET"}')
+
             def do_POST(self) -> None:
                 n = int(self.headers.get("Content-Length", "0"))
                 parsed = json.loads(self.rfile.read(n).decode())
@@ -1661,45 +1668,105 @@ class DoorLimitTests(unittest.TestCase):
         self.assertEqual(sorted(given, reverse=True), given)
         self.assertEqual(3, len(given))
 
-    def test_redirect_keeps_the_original_deadline(self):
-        import threading
-        import time
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    @staticmethod
+    def _redirect(handler, status, location):
+        handler.send_response(status)
+        if location is not None:
+            handler.send_header("Location", location)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+        return True
 
-        class Slow(BaseHTTPRequestHandler):
-            def log_message(self, *_args) -> None:
-                return
+    @staticmethod
+    def _refusal(req_id):
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32000, "message": "upstream redirect refused"},
+        }
 
-            def do_GET(self) -> None:
-                try:
-                    for _ in range(100):
-                        self.wfile.write(b"H")
-                        time.sleep(0.03)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
+    def test_remote_redirect_refused_without_second_request(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
 
-        slow = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
-        threading.Thread(target=slow.serve_forever, args=(0.01,), daemon=True).start()
-        self.addCleanup(slow.server_close)
-        self.addCleanup(slow.shutdown)
+        target = _FakeUpstream()
+        self.addCleanup(target.close)
 
         def respond(handler, _parsed):
-            handler.send_response(302)
-            handler.send_header(
-                "Location", f"http://127.0.0.1:{slow.server_address[1]}/"
-            )
-            handler.send_header("Content-Length", "0")
-            handler.end_headers()
+            return self._redirect(handler, code, location)
+
+        mod, up, port = self._door(remote=True, respond=respond)
+        other = target.url.replace("127.0.0.1", "localhost")
+        cases = [
+            (status, base + "/login?token=private-marker")
+            for base in (other, up.url)
+            for status in (301, 302, 303, 307, 308)
+        ]
+        cases.extend([
+            (302, None), (302, "http://[bad"), (302, "file:///private-marker"),
+            (300, "/private-marker"), (304, None), (399, "/private-marker"),
+        ])
+        for code, location in cases:
+            with self.subTest(code=code, location=location):
+                before = up.count()
+                target_before = target.count()
+                stderr = StringIO()
+                with redirect_stderr(stderr):
+                    status, headers, reply = self._http(port, self._call("caller"))
+                self.assertEqual(target_before, target.count())
+                self.assertEqual(before + 1, up.count())
+                self.assertEqual(502, status)
+                self.assertEqual(self._refusal("caller"), reply)
+                self.assertEqual("*", headers["Access-Control-Allow-Origin"])
+                visible = (
+                    str(headers) + json.dumps(reply) + str(self.log) + stderr.getvalue()
+                )
+                for marker in (self.SECRET, self.ID, "private-marker", location):
+                    if marker:
+                        self.assertNotIn(marker, visible)
+                self._assert_all_slots_free(mod)
+
+    def test_remote_redirect_batch_ids_and_first_failure(self):
+        def respond(handler, parsed):
+            if isinstance(parsed, list) or parsed["id"] == 2:
+                return self._redirect(handler, 302, "/login")
+            if parsed["id"] == 4:
+                payload = json.dumps(_FakeUpstream.result(parsed)).encode()
+                _FakeUpstream.send(handler, 429, payload)
+                return True
+            return False
+
+        mod, up, port = self._door(remote=True, respond=respond)
+        allowed = [self._call(1), self._call(2)]
+        status, _, reply = self._http(port, allowed)
+        self.assertEqual((502, self._refusal(None)), (status, reply))
+        self.assertEqual([allowed], up.seen)
+        for first, expected in ((1, 502), (4, 429)):
+            with self.subTest(first=first):
+                calls = [self._call(i) for i in (first, 2, 3)]
+                before = up.count()
+                status, _, reply = self._http(port, [self._call(0, "nope")] + calls)
+                self.assertEqual(expected, status)
+                self.assertEqual(calls, up.seen[before:])
+                self.assertEqual(0, reply[0]["id"])
+                self.assertEqual(-32601, reply[0]["error"]["code"])
+                self.assertEqual(
+                    [up.result(calls[0]), self._refusal(2), up.result(calls[2])],
+                    reply[1:],
+                )
+                self._assert_all_slots_free(mod)
+
+    def test_remote_http_errors_pass_through(self):
+        def respond(handler, parsed):
+            _FakeUpstream.send(handler, parsed["id"], b'{"error":"original"}')
             return True
 
-        _mod, _up, port = self._door(
-            remote=True, respond=respond, REQUEST_DEADLINE_SECS=0.4
-        )
-        start = time.monotonic()
-        status, _headers, parsed = self._http(port, self._call(5))
-        self.assertLess(time.monotonic() - start, 1.2)
-        self.assertEqual(502, status)
-        self.assertEqual("upstream timeout", parsed["error"]["message"])
+        _, up, port = self._door(remote=True, respond=respond)
+        for code in (403, 429, 503):
+            with self.subTest(code=code):
+                status, _, reply = self._http(port, self._call(code))
+                self.assertEqual((code, {"error": "original"}), (status, reply))
+        self.assertEqual(3, up.count())
 
     def test_large_bodies_survive_the_bounded_connection(self):
         """Near-limit request and multi-megabyte chunked reply, byte for byte."""

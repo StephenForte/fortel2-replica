@@ -691,12 +691,20 @@ class _DeadlineHTTPSHandler(_DeadlineMixin, urllib.request.HTTPSHandler):
     pass
 
 
-class _DeadlineRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, *args: Any) -> Any:
-        new = super().redirect_request(req, *args)
-        if new is not None and hasattr(req, "deadline"):
-            new.deadline = req.deadline
-        return new
+class UpstreamRedirect(Exception):
+    """A remote forward must never send Access headers to a redirect target."""
+
+
+class _RemoteErrorProcessor(urllib.request.HTTPErrorProcessor):
+    def http_response(self, request: Any, response: Any) -> Any:
+        # Intercept before urllib dispatches to HTTPRedirectHandler, which
+        # parses Location even before it calls redirect_request.
+        if _remote_upstream() and 300 <= response.code < 400:
+            response.close()
+            raise UpstreamRedirect
+        return super().http_response(request, response)
+
+    https_response = http_response
 
 
 def max_inflight_from_env() -> int:
@@ -731,7 +739,7 @@ class FilterState:
                 urllib.request.build_opener(
                     _DeadlineHTTPHandler,
                     _DeadlineHTTPSHandler,
-                    _DeadlineRedirectHandler,
+                    _RemoteErrorProcessor,
                 )
             )
 
@@ -820,11 +828,18 @@ def _upstream_timeout_reply(req_id: Any = None) -> tuple[int, bytes, str]:
 
 
 def _forward(
-    body: bytes, content_type: str, deadline: Optional[float] = None
+    body: bytes,
+    content_type: str,
+    deadline: Optional[float] = None,
+    *,
+    req_id: Any = None,
 ) -> tuple[int, bytes, str]:
     """POST once upstream; never retried. Any timeout becomes UpstreamTimeout."""
     try:
         return _forward_once(body, content_type, deadline)
+    except UpstreamRedirect:
+        err = reject_response(req_id, "upstream redirect refused", JSONRPC_SERVER_ERROR)
+        return 502, json.dumps(err).encode(), "application/json"
     except _TIMEOUT_TYPES:
         raise UpstreamTimeout("upstream timeout") from None
     except urllib.error.URLError as exc:
@@ -970,7 +985,7 @@ def handle_jsonrpc_body(body: bytes, content_type: str) -> tuple[int, bytes, str
         req_id = _request_id(items[0])
         try:
             with _forwarding_slot(req_id) as deadline:
-                return _forward(body, content_type, deadline)
+                return _forward(body, content_type, deadline, req_id=req_id)
         except UpstreamBodyTooLarge:
             return _upstream_too_large_reply(req_id)
         except UpstreamBodyTruncated:
@@ -1038,7 +1053,10 @@ def _assemble_batch(
             continue
         try:
             status, payload, _ctype = _forward(
-                json.dumps(item).encode(), "application/json", deadline
+                json.dumps(item).encode(),
+                "application/json",
+                deadline,
+                req_id=_request_id(item),
             )
         except UpstreamTimeout:
             stop_sending = True
