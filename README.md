@@ -237,6 +237,8 @@ The replica gateway above is L1-derived (~3 minutes behind the sequencer tip). S
 
 A third diskless Web Service (`fortel2-sequencer-rpc`, `https://fortel2-sequencer-rpc.onrender.com`) runs the same method filter against the Access-gated sequencer. Browsers talk to this URL; Access headers stay on the server. The table below is that service's config.
 
+If you see `upstream redirect refused`, the sequencer door received an HTTP 3xx and stopped before following it, so check the Cloudflare Access service token first.
+
 ### Dashboard
 
 Same GitHub repo, **third** service, same Oregon env. Live as `fortel2-sequencer-rpc`. Dashboard-created — **New → Web Service**, unattached (R-0008). Python native, not Docker (pointing this Web Service at `Dockerfile.reth` would boot a second verifier).

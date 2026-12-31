@@ -1494,3 +1494,15 @@ One client can still take all four slots. Tip reads then return 503 and the expl
 ForteL2 RPC-1 adds the origin limits after this merges. That order is a one-time exception to the "ForteL2 first" rule, set by D-0188.
 
 Next free R-id is **R-0043**.
+
+## R-0043 — Refuse upstream redirects on the public sequencer door
+
+*2026-12-31 · ForteL2 D-0188 (RPC-4) · follows R-0009 and R-0042*
+
+The remote door sends Cloudflare Access credentials to one approved origin. Following a redirect can send those headers to another host or return a login page as a successful RPC response. Refuse every remote 3xx before urllib parses `Location`, even for the same host. Close the response without reading its body, following the redirect or logging the target. Loopback behavior is unchanged.
+
+Return HTTP 502 with JSON-RPC `-32000` `upstream redirect refused`. Keep the caller's ID for a single request and return one error with a null ID for an all-allowed batch. In a mixed batch, keep the first non-2xx status, attach the error to the affected ID and continue under R-0042's deadline rules.
+
+**R-0042 remaining edges.** ForteL2 RPC-1 closed the slot-wait edge. The origin now counts its wait for a slot against its 30 s. The operator confirmed RPC-1 live on 2026-12-31 (`max_inflight=12` in the origin filter's startup log). A slow name lookup can still outlast the deadline.
+
+Next free R-id is **R-0044**.
