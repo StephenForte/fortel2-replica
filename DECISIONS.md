@@ -1487,7 +1487,7 @@ Next free R-id is **R-0042**.
 
 **A mixed batch stops sending once less than 30 s is left** (operator decision, 2026-12-30). A mixed batch is sent one item at a time and the origin starts a new 30 s for each. A late item could therefore still be running at the origin after this door had answered and freed its slot. In a scaled run with fakes, a cap of 4 peaked at 8 calls at the origin without this rule and 4 with it. Results already received are kept; unsent items get `-32000` `not executed: request deadline exceeded`. The cost is that a mixed batch still running after 10 s is cut short. Single calls and all-allowed batches are one forward, so the rule does not affect them. The two numbers move together: this one must not be lower than the origin's deadline.
 
-**Remaining edge.** The origin's own wait for a slot (up to 5 s) does not count against its 30 s. If all 12 origin slots are busy, an item sent with just over 30 s left could still outlast this door's slot by up to about 5 s.
+**Remaining edges.** The 40 s covers connecting, TLS, sending and the whole reply, but Python cannot interrupt a name lookup, so a slow one is only noticed afterwards. The origin's own wait for a slot (up to 5 s) does not count against its 30 s. If all 12 origin slots are busy, an item sent with just over 30 s left could still outlast this door's slot by up to about 5 s.
 
 One client can still take all four slots. Tip reads then return 503 and the explorer falls back to the replica. Method cost stays unweighted (R-0007).
 

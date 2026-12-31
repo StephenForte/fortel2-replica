@@ -1590,30 +1590,143 @@ class DoorLimitTests(unittest.TestCase):
         self.assertEqual(1, up.peak)
 
     def test_trickling_upstream_cannot_outlast_the_deadline(self):
+        """Every phase of the reply shares one deadline, not one each."""
         import time
 
+        ok = b"HTTP/1.1 200 OK\r\n"
+        chunked = ok + b"Transfer-Encoding: chunked\r\n\r\n"
+        cases = {
+            "status-line": (b"", b"HTTP/1.1 200 " + b"O" * 100),
+            "headers": (ok, b"X-Pad: 1\r\n" * 20),
+            "body": (ok + b"Content-Length: 1000\r\n\r\n", b" " * 100),
+            "chunk-size": (chunked, b"0" * 100),
+            "chunk-payload": (chunked + b"64\r\n", b" " * 100),
+            "chunk-trailers": (chunked + b"0\r\n", b"a: b\r\n" * 20),
+            "http-error-body": (
+                b"HTTP/1.1 500 No\r\nContent-Length: 1000\r\n\r\n",
+                b" " * 100,
+            ),
+        }
+        for name, (first, drip) in cases.items():
+
+            def respond(handler, _parsed, first=first, drip=drip):
+                handler.close_connection = True
+                try:
+                    handler.wfile.write(first)
+                    for i in range(len(drip)):
+                        handler.wfile.write(drip[i : i + 1])
+                        time.sleep(0.03)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return True
+
+            mod, up, port = self._door(
+                remote=True, respond=respond, REQUEST_DEADLINE_SECS=0.4
+            )
+            with self.subTest(phase=name):
+                start = time.monotonic()
+                status, _headers, parsed = self._http(port, self._call(5))
+                self.assertLess(time.monotonic() - start, 1.2)
+                self.assertEqual(502, status)
+                self.assertEqual(5, parsed["id"])
+                self.assertEqual("upstream timeout", parsed["error"]["message"])
+                self.assertEqual(1, up.count())
+                self._assert_all_slots_free(mod)
+
+    def test_unreachable_addresses_share_one_deadline(self):
+        import socket
+        import time
+        from unittest.mock import patch
+
+        mod, _up, _port = self._door(remote=True, REQUEST_DEADLINE_SECS=0.4)
+        mod.STATE.upstream = "http://origin.test"
+        given: list = []
+
+        def unreachable(_address, timeout=None, _source=None):
+            given.append(timeout)
+            time.sleep(min(timeout, 0.15))
+            raise socket.timeout("timed out")
+
+        infos = [(2, 1, 6, "", (f"192.0.2.{i}", 80)) for i in range(1, 9)]
+        start = time.monotonic()
+        with patch.object(socket, "getaddrinfo", return_value=infos), patch.object(
+            socket, "create_connection", unreachable
+        ):
+            status, payload, _ctype = mod.handle_jsonrpc_body(
+                json.dumps(self._call(5)).encode(), "application/json"
+            )
+        self.assertLess(time.monotonic() - start, 1.0)
+        self.assertEqual(502, status)
+        self.assertEqual("upstream timeout", json.loads(payload)["error"]["message"])
+        self.assertEqual(sorted(given, reverse=True), given)
+        self.assertEqual(3, len(given))
+
+    def test_redirect_keeps_the_original_deadline(self):
+        import threading
+        import time
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Slow(BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                try:
+                    for _ in range(100):
+                        self.wfile.write(b"H")
+                        time.sleep(0.03)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        slow = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+        threading.Thread(target=slow.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(slow.server_close)
+        self.addCleanup(slow.shutdown)
+
         def respond(handler, _parsed):
-            handler.send_response(200)
-            handler.send_header("Content-Length", "1000")
+            handler.send_response(302)
+            handler.send_header(
+                "Location", f"http://127.0.0.1:{slow.server_address[1]}/"
+            )
+            handler.send_header("Content-Length", "0")
             handler.end_headers()
-            try:
-                for _ in range(100):
-                    handler.wfile.write(b" ")
-                    time.sleep(0.05)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
             return True
 
-        _mod, up, port = self._door(
+        _mod, _up, port = self._door(
             remote=True, respond=respond, REQUEST_DEADLINE_SECS=0.4
         )
         start = time.monotonic()
         status, _headers, parsed = self._http(port, self._call(5))
-        self.assertLess(time.monotonic() - start, 2.0)
+        self.assertLess(time.monotonic() - start, 1.2)
         self.assertEqual(502, status)
-        self.assertEqual(5, parsed["id"])
         self.assertEqual("upstream timeout", parsed["error"]["message"])
-        self.assertEqual(1, up.count())
+
+    def test_large_bodies_survive_the_bounded_connection(self):
+        """Near-limit request and multi-megabyte chunked reply, byte for byte."""
+        big = "b" * (3 << 20)
+
+        def respond(handler, parsed):
+            out = json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "result": [len(parsed["params"][0]), big]}
+            ).encode()
+            handler.protocol_version = "HTTP/1.1"
+            handler.send_response(200)
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            for start in range(0, len(out), 100_000):
+                part = out[start : start + 100_000]
+                handler.wfile.write(f"{len(part):x}\r\n".encode() + part + b"\r\n")
+            handler.wfile.write(b"0\r\n\r\n")
+            return True
+
+        _mod, up, port = self._door(remote=True, respond=respond)
+        call = self._call(1)
+        call["params"] = ["a" * 1_000_000]
+        status, _headers, parsed = self._http(port, call)
+        self.assertEqual(200, status)
+        self.assertEqual([1_000_000, big], parsed["result"])
+        self.assertEqual([call], up.seen)
 
     def test_every_timeout_type_is_a_timeout_and_is_not_retried(self):
         import socket
